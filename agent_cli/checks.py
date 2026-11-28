@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .busy import running
+
 
 def relative_paths(text: str, root: Path) -> str:
     """Shorten full paths in text meant for the model: project -> ., home -> ~."""
@@ -89,10 +91,11 @@ def custom_lint(root: Path, files: List[str], cmd: str, timeout: int = 60) -> Op
     quoted = " ".join(shlex.quote(f) for f in files)
     full_cmd = cmd.replace("{files}", quoted)
     try:
-        r = subprocess.run(
-            full_cmd, shell=True, cwd=root,
-            capture_output=True, text=True, timeout=timeout,
-        )
+        with running(full_cmd):
+            r = subprocess.run(
+                full_cmd, shell=True, cwd=root,
+                capture_output=True, text=True, timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
         return f"Lint command timed out after {timeout}s: {full_cmd}"
     if r.returncode != 0:
@@ -103,10 +106,11 @@ def custom_lint(root: Path, files: List[str], cmd: str, timeout: int = 60) -> Op
 def run_tests(root: Path, cmd: str, timeout: int = 600) -> Tuple[bool, str]:
     """Run the test command. Returns (passed, output)."""
     try:
-        r = subprocess.run(
-            cmd, shell=True, cwd=root,
-            capture_output=True, text=True, timeout=timeout,
-        )
+        with running(cmd):
+            r = subprocess.run(
+                cmd, shell=True, cwd=root,
+                capture_output=True, text=True, timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
         return False, f"Test command timed out after {timeout}s: {cmd}"
     output = relative_paths((r.stdout + r.stderr).strip(), root)

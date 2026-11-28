@@ -15,6 +15,8 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from .busy import running
+
 
 def detect_android(root: Path, mode: str = "auto") -> Optional[Dict]:
     """Detect an Android project.
@@ -275,10 +277,11 @@ def run_gradle(
     gradlew = root / "gradlew"
     cmd_parts = [str(gradlew)] + tasks + gradle_args.split()
     try:
-        r = subprocess.run(
-            cmd_parts, cwd=root,
-            capture_output=True, text=True, timeout=timeout,
-        )
+        with running("./gradlew " + " ".join(tasks)):
+            r = subprocess.run(
+                cmd_parts, cwd=root,
+                capture_output=True, text=True, timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
         return False, f"Gradle timed out after {timeout}s"
     output = (r.stdout + r.stderr).strip()

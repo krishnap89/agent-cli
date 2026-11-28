@@ -7,6 +7,7 @@ from rich.prompt import Confirm
 from rich.text import Text
 
 from . import redact
+from .busy import running
 from .checks import relative_paths
 from .config import Config
 from .repomap import RepoMap
@@ -565,10 +566,11 @@ class Tools:
         if not self._confirm(f"run `{command}`"):
             return "User denied the command."
         try:
-            r = subprocess.run(
-                command, shell=True, cwd=self.root,
-                capture_output=True, text=True, timeout=120,
-            )
+            with running(command):
+                r = subprocess.run(
+                    command, shell=True, cwd=self.root,
+                    capture_output=True, text=True, timeout=120,
+                )
         except subprocess.TimeoutExpired:
             return "Command timed out after 120s."
         out = f"exit code: {r.returncode}\n--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}"

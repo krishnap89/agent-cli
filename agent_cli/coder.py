@@ -22,6 +22,7 @@ from rich.markup import escape
 from rich.syntax import Syntax
 
 from .agent import THINK_RE, show
+from .busy import running
 from .android import (
     detect_android, compile_tasks, run_gradle, parse_kotlin_errors,
     format_kotlin_errors, format_detected_modules, is_offline_dependency_error,
@@ -1663,8 +1664,9 @@ class Coder:
     def run(self, command: str) -> None:
         failed = True
         try:
-            r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
-                               text=True, timeout=600)
+            with running(command):
+                r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
+                                   text=True, timeout=600)
             output = relative_paths((r.stdout + r.stderr).strip(), self.root)
             status = f"exit code {r.returncode}"
             failed = r.returncode != 0
