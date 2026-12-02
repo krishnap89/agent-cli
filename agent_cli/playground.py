@@ -159,6 +159,8 @@ def run(cfg: Config, messages: list, stop: List[str], send: Callable[[dict], Non
             if streamed:
                 slots: dict = {}
                 for kind, value in iter_stream_events(cfg, recorded(resp)):
+                    if kind == "usage":
+                        continue  # recorded() already keeps it
                     if first is None and kind != "finish":
                         first = elapsed()
                     if kind == "finish":

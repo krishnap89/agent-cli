@@ -34,6 +34,11 @@ AGENT_DEBUG=1 (print raw server responses),
 AGENT_HTTP_LOG=<path> (append every HTTP request and reply to that file, bearer
 token redacted, secrets masked; unset = off), AGENT_STREAM (default 1),
 AGENT_RETRIES (default 3, retries 429/502/503/504).
+AGENT_USAGE (default 1: after each turn, show tokens in and out and output speed,
+e.g. `done in 6.2s, 3 tool calls · ↑ 12.3k (9.1k cached) ↓ 840 · 38 tok/s`;
+when streaming it asks for counts with `stream_options.include_usage`, and stops
+asking if the server rejects that; `~` marks counts guessed from reply length
+because the server sent none; 0 = off).
 AGENT_KEEP_SPECIAL_TOKENS (default 1: sends vLLM `skip_special_tokens: false`, so
 Qwen's `<tool_call>` markup isn't stripped; set 0 for servers that reject it),
 AGENT_THINKING (unset = server default, 0 = Qwen3 thinking off, 1 = on),

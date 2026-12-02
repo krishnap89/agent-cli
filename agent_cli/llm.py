@@ -106,6 +106,10 @@ class Reply:
         # Native tool calls, if the server's tool parser extracted them:
         # [{"name": str, "arguments": dict or str}]
         self.tool_calls = tool_calls or []
+        # The server's token counts ({} if it sent none) and, for a streamed
+        # reply, seconds from the first token to the last (None if unknown).
+        self.usage: dict = {}
+        self.gen_seconds: Optional[float] = None
 
 
 def _headers(cfg: Config) -> dict:
@@ -130,6 +134,8 @@ def build_payload(cfg: Config, messages: list, stop: Optional[List[str]] = None,
     }
     if stop:
         payload["stop"] = stop
+    if payload["stream"] and cfg.usage:
+        payload["stream_options"] = {"include_usage": True}
     if cfg.keep_special_tokens:
         payload["skip_special_tokens"] = False
     if cfg.thinking in ("0", "1"):
@@ -169,7 +175,13 @@ def chat(
     attempts = cfg.retries + 1
     for attempt in range(1, attempts + 1):
         try:
-            reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format)
+            try:
+                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format)
+            except LLMError as e:
+                if not _rejects_usage(cfg, e):
+                    raise
+                cfg.usage = False  # this server won't take it: stop asking
+                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format)
             redact.report_counts(counts)
             return reply
         except _Retryable as e:
@@ -180,6 +192,13 @@ def chat(
                 on_retry(str(e), attempt, wait)
             time.sleep(wait)
     raise LLMError("unreachable")
+
+
+def _rejects_usage(cfg: Config, e: LLMError) -> bool:
+    """True if a 400/422 names stream_options: an older server refusing the token-count field."""
+    msg = str(e)
+    return (cfg.usage and cfg.stream and "stream_options" in msg
+            and (msg.startswith("HTTP 400") or msg.startswith("HTTP 422")))
 
 
 def _masked(cfg: Config, messages: list):
@@ -233,6 +252,7 @@ def iter_stream_events(cfg: Config, resp):
       ("thinking", text)  a piece of the model's reasoning
       ("tool", (index, name_delta, args_delta))  a tool-call delta
       ("finish", reason)  the finish_reason for a choice
+      ("usage", dict)     token counts, sent after the reply if asked for
 
     The response is lines like 'data: {json}' ending with 'data: [DONE]'.
     Shared by llm.chat and web.py so the SSE wire format lives in one place.
@@ -292,6 +312,8 @@ def iter_stream_events(cfg: Config, resp):
             if choice.get("finish_reason"):
                 yield from flush()
                 yield ("finish", choice["finish_reason"])
+        if isinstance(chunk.get("usage"), dict):
+            yield ("usage", chunk["usage"])
     yield from flush()
 
 
@@ -301,6 +323,8 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
     n_content = n_reasoning = 0
     tools = {}  # index -> {"name": str, "arguments": str}, built up from deltas
     done = False
+    usage: dict = {}
+    first = last = None  # times of the first and last generated piece
 
     def watched():
         nonlocal done
@@ -309,7 +333,12 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
             yield raw
 
     for kind, value in iter_stream_events(cfg, watched()):
-        if kind == "content":
+        if kind in ("content", "thinking", "tool"):
+            last = time.monotonic()
+            first = first or last
+        if kind == "usage":
+            usage = value
+        elif kind == "content":
             content.append(value)
             n_content += len(value)
             if on_progress:
@@ -335,7 +364,11 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
     if not finish and not done:
         finish = "incomplete"
     calls = [tools[i] for i in sorted(tools)]
-    return Reply("".join(content), finish, "".join(reasoning), calls, tool_format)
+    reply = Reply("".join(content), finish, "".join(reasoning), calls, tool_format)
+    reply.usage = usage
+    if first is not None:
+        reply.gen_seconds = last - first
+    return reply
 
 
 def _parse_full(cfg: Config, data: dict, tool_format: str = "") -> Reply:
@@ -346,7 +379,7 @@ def _parse_full(cfg: Config, data: dict, tool_format: str = "") -> Reply:
     try:
         choice = data["choices"][0]
         msg = choice["message"]
-        return Reply(
+        reply = Reply(
             content=red.unmask_text(msg.get("content") or ""),
             finish_reason=choice.get("finish_reason") or "",
             reasoning=red.unmask_text(msg.get("reasoning_content") or msg.get("reasoning") or ""),
@@ -358,6 +391,9 @@ def _parse_full(cfg: Config, data: dict, tool_format: str = "") -> Reply:
         )
     except (KeyError, IndexError, TypeError) as e:
         raise LLMError(f"Unexpected response shape: {json.dumps(data)[:500]}") from e
+    if isinstance(data.get("usage"), dict):
+        reply.usage = data["usage"]
+    return reply
 
 
 def open_stream(cfg: Config, messages: list, temperature: Optional[float] = None,

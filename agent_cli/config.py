@@ -47,6 +47,9 @@ class Config:
     timeout: int = int(os.getenv("AGENT_TIMEOUT", "300"))  # seconds per LLM request
     stream: bool = os.getenv("AGENT_STREAM", "1") not in ("0", "false")  # avoids 504s
     retries: int = int(os.getenv("AGENT_RETRIES", "3"))  # on 429/502/503/504
+    # Ask for token counts when streaming (stream_options.include_usage) and show
+    # them after each turn. Turned off by itself if the server rejects the field.
+    usage: bool = os.getenv("AGENT_USAGE", "1") not in ("0", "false")
     use_map: bool = os.getenv("AGENT_MAP", "1") not in ("0", "false")
     map_chars: int = int(os.getenv("AGENT_MAP_CHARS", "4000"))  # repo map size in the prompt
     context_chars: int = parse_context_chars(os.getenv("AGENT_CONTEXT_CHARS", ""))  # default no limit; set chars to cap

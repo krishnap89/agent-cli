@@ -43,6 +43,14 @@ class _Handler(BaseHTTPRequestHandler):
         req = json.loads(raw)
         self.server.requests.append(req)  # type: ignore[attr-defined]
 
+        stream = req.get("stream", False)
+        if stream and "stream_options" in req and self.server.reject_stream_options:  # type: ignore[attr-defined]
+            self.send_response(400)  # before the script: a refused request uses no reply
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": "unknown field stream_options"}')
+            return
+
         script = self.server.script  # type: ignore[attr-defined]
         idx = self.server.call_index  # type: ignore[attr-defined]
         self.server.call_index = idx + 1  # type: ignore[attr-defined]
@@ -56,9 +64,8 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             reply_text = "(no more scripted replies)"
 
-        stream = req.get("stream", False)
         if stream:
-            self._send_stream(reply_text)
+            self._send_stream(reply_text, (req.get("stream_options") or {}).get("include_usage"))
         else:
             self._send_json(reply_text)
 
@@ -74,7 +81,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_stream(self, text: str):
+    def _send_stream(self, text: str, usage: bool = False):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -94,6 +101,11 @@ class _Handler(BaseHTTPRequestHandler):
             }]
         })
         self.wfile.write(f"data: {done_chunk}\n\n".encode())
+        if usage:  # as OpenAI sends it: a last chunk with no choices
+            usage_chunk = json.dumps({"choices": [], "usage": {
+                "prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230,
+                "prompt_tokens_details": {"cached_tokens": 1000}}})
+            self.wfile.write(f"data: {usage_chunk}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
@@ -112,9 +124,12 @@ class FakeServer:
             cfg = Config(base_url=srv.base_url, ...)
     """
 
-    def __init__(self, script: Optional[List[ScriptEntry]] = None):
+    def __init__(self, script: Optional[List[ScriptEntry]] = None,
+                 reject_stream_options: bool = False):
         self.script = script or []
         self.httpd = HTTPServer(("127.0.0.1", 0), _Handler)
+        # Answer 400 to stream_options, like an older server.
+        self.httpd.reject_stream_options = reject_stream_options  # type: ignore[attr-defined]
         self.httpd.script = self.script  # type: ignore[attr-defined]
         self.httpd.requests = []  # type: ignore[attr-defined]
         self.httpd.call_index = 0  # type: ignore[attr-defined]

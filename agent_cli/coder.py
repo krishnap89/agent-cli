@@ -48,6 +48,7 @@ from . import redact, textfile
 from .repomap import RepoMap
 from .risk import CheckFacts, callers_not_updated, model_risk_line, risk_note, strip_risk_line
 from .style import with_style
+from .usage import TurnUsage
 from .testgen import (
     resolve_target, detect_test_setup, classify_class, check_required_libs,
     has_suspend_funs, has_flow_or_viewmodelscope, has_constructor_deps,
@@ -242,6 +243,7 @@ class Coder:
         self.editable: Dict[str, None] = {}   # ordered sets of repo-relative paths
         self.read_only: Dict[str, None] = {}
         self.history: List[dict] = []
+        self._turn_usage: Optional[TurnUsage] = None  # set while send() runs
         self.undo_stack: List[Dict[str, Optional[bytes]]] = []  # exact bytes, None = new file
         self._undo_owner: Optional[dict] = None  # the `changed` dict of the newest step
         self.last_diffs: List[str] = []
@@ -467,6 +469,10 @@ class Coder:
         except LLMError as e:
             console.print(f"[red]{e}[/red]")
             return None
+        if self._turn_usage is not None:
+            self._turn_usage.add(reply)  # _send prints the turn's total
+        else:
+            self._print_usage(TurnUsage.of(reply))
         text = THINK_RE.sub("", reply.content).strip()
         if reply.finish_reason == "length":
             console.print("[yellow](reply was cut off: raise AGENT_MAX_TOKENS)[/yellow]")
@@ -476,10 +482,21 @@ class Coder:
         old_mode = self.mode
         if mode:
             self.mode = mode
+        outer = self._turn_usage is None  # a resend inside send() adds to the same total
+        if outer:
+            self._turn_usage = TurnUsage()
         try:
             self._send(user_text, _resend)
         finally:
             self.mode = old_mode
+            if outer:
+                usage, self._turn_usage = self._turn_usage, None
+                self._print_usage(usage)
+
+    def _print_usage(self, usage: "TurnUsage") -> None:
+        line = usage.line() if self.cfg.usage else None
+        if line:
+            console.print(f"[dim]{line}[/dim]", highlight=False)
 
     def _send(self, user_text: str, resend: bool) -> None:
         self._model_risks: List[str] = []

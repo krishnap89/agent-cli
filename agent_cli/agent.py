@@ -14,6 +14,7 @@ from .notes import load_notes
 from .repomap import RepoMap
 from .term import safe_markup, safe_text
 from .tools import TOOL_SCHEMAS, JIRA_TOOL_SCHEMAS, Tools
+from .usage import TurnUsage
 from .jira import is_configured as is_jira_configured
 
 console = Console(emoji=False)  # :codes: in model text are not emoji
@@ -671,6 +672,7 @@ class Agent:
         file_nudged = False
         started = time.monotonic()
         tool_count = 0
+        self._usage = TurnUsage()
         for _ in range(self.cfg.max_turns):
             try:
                 with console.status("[dim]waiting for model...[/dim]") as status:
@@ -690,6 +692,7 @@ class Agent:
                 console.print(f"[red]{safe_markup(str(e))}[/red]")
                 self.messages.pop() if self.messages[-1]["role"] == "user" else None
                 return
+            self._usage.add(reply)
             text = strip_thinking(reply.content, self.cfg.tool_format)
             if self.cfg.show_thinking:
                 gist = thinking_gist(reply.reasoning, reply.content)
@@ -788,7 +791,7 @@ class Agent:
                                     "A code block does nothing on its own. " + how),
                     })
                     continue
-                self._print_footer(started, tool_count)
+                self._print_footer(started, tool_count, self._token_line())
                 return  # plain answer = done
 
             results = [self._run_tool(c) for c in calls]
@@ -797,18 +800,22 @@ class Agent:
             self.messages.append({"role": "user", "content": "\n".join(results)})
 
         console.print("[red]Stopped: hit max_turns.[/red]")
-        self._print_footer(started, tool_count)
+        self._print_footer(started, tool_count, self._token_line())
+
+    def _token_line(self) -> str:
+        return (self._usage.line() or "") if self.cfg.usage else ""
 
     @staticmethod
-    def _print_footer(started: float, tool_count: int) -> None:
-        """Close a turn with how long it took and how much work it did."""
+    def _print_footer(started: float, tool_count: int, tokens: str = "") -> None:
+        """Close a turn with how long it took, how much work it did and its tokens."""
         elapsed = time.monotonic() - started
         took = f"{elapsed:.1f}s" if elapsed < 60 else f"{elapsed / 60:.1f}m"
+        line = f"done in {took}"
         if tool_count:
-            console.print(f"[dim]done in {took}, {tool_count} tool call"
-                          f"{'' if tool_count == 1 else 's'}[/dim]")
-        else:
-            console.print(f"[dim]done in {took}[/dim]")
+            line += f", {tool_count} tool call{'' if tool_count == 1 else 's'}"
+        if tokens:
+            line += f" · {tokens}"
+        console.print(f"[dim]{line}[/dim]", highlight=False)
 
     @staticmethod
     def _from_native(tool_calls: list) -> tuple[list[dict], list[str]]:
