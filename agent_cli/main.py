@@ -6,7 +6,7 @@ import typer
 from rich.console import Console
 
 from .agent import Agent
-from .config import Config
+from .config import TOOL_FORMATS, Config
 from .folders import Folders
 from .input_reader import read_message, set_completer, was_erased
 from .mentions import expand as expand_mentions
@@ -37,6 +37,26 @@ class _Session:
     coder: Optional["Coder"] = None  # built on first use of a pipeline
 
 
+def _split_model_arg(arg: str):
+    """'/model qwen action' -> ('qwen', 'action'). A format word counts only after a
+    name, so a model that happens to be called 'action' can still be picked."""
+    words = arg.split()
+    if len(words) >= 2 and words[-1] in TOOL_FORMATS:
+        return " ".join(words[:-1]), words[-1]
+    return arg.strip(), None
+
+
+def _set_format(cfg: Config, agent: Agent, fmt: str) -> None:
+    """Switch the tool-call format now: the agent gets a new system prompt."""
+    if fmt == cfg.tool_format:
+        console.print(f"[dim]Tool format: {fmt} (unchanged)[/dim]")
+        return
+    cfg.tool_format = fmt
+    cleared = agent.sync_format()
+    note = " [dim](history cleared)[/dim]" if cleared else ""
+    console.print(f"[green]Tool format: {fmt}[/green]{note}")
+
+
 def _new_session(cfg: Config, chat_only: bool) -> _Session:
     return _Session(cfg, Agent(cfg, chat_only=chat_only), load_skills(cfg.workdir))
 
@@ -63,6 +83,8 @@ def main(
     yes: bool = typer.Option(False, "--yes", "-y", help="Auto-approve writes and commands."),
     model: Optional[str] = typer.Option(None, "--model", "-m"),
     base_url: Optional[str] = typer.Option(None, "--base-url", "-u", help="OpenAI-compatible endpoint"),
+    tool_format: Optional[str] = typer.Option(
+        None, "--format", "-f", help="Tool-call format: xml or action (default AGENT_TOOL_FORMAT)."),
     workdir: Path = typer.Option(Path.cwd(), "--dir", "-d"),
     check: bool = typer.Option(False, "--check", help="Test the server and list models."),
     chat_only: bool = typer.Option(False, "--chat", "-c", help="Chat only: no tools, no file access."),
@@ -76,6 +98,10 @@ def main(
         cfg.model = model
     if base_url:
         cfg.base_url = base_url
+    if tool_format:
+        if tool_format not in TOOL_FORMATS:
+            raise typer.BadParameter(f"use {' or '.join(TOOL_FORMATS)}", param_hint="--format")
+        cfg.tool_format = tool_format
     redact.set_reporter(redact.rich_reporter(console))
     if check:
         try:
@@ -154,7 +180,7 @@ def main(
         _route_or_ask(prompt)
         return
 
-    console.print(f"[bold]agent[/bold] · {cfg.model} @ {cfg.base_url} · {cfg.workdir}")
+    console.print(f"[bold]agent[/bold] · {cfg.model} @ {cfg.base_url} · {cfg.tool_format} format · {cfg.workdir}")
     if cfg.notes_enabled:
         notes_path, notes_text = load_notes(cfg.workdir, cfg.notes_file, cfg.notes_chars)
         if notes_path:
@@ -167,7 +193,7 @@ def main(
                   "/review \\[target] = code review, "
                   "/test-gen <class> = generate tests, /doc <target> = generate docs, "
                   "/map \\[query] = build repo map, /notes = show notes, /skills = list skills, "
-                  "/model \\[name] = switch model, /clear = reset, /exit = quit.\n"
+                  "/model \\[name] \\[xml|action] = switch model, /format \\[xml|action] = tool-call format, /clear = reset, /exit = quit.\n"
                   "Writing: /grammar, /rephrase, /tone <style>, /email, /slack — each takes text "
                   '(inline or a """ block).\n'
                   '""" starts/ends a multi-line message; pastes are kept together.[/dim]\n')
@@ -206,6 +232,9 @@ def main(
                     session = switched
                     cfg, agent, skills = session.cfg, session.agent, session.skills
                     use_completer()
+                    if agent.sync_format():  # the format is shared; this session had the other
+                        console.print(f"[dim]Tool format here is now {cfg.tool_format} "
+                                      "(this folder's history cleared).[/dim]")
                 continue
             if folders.is_missing():
                 continue
@@ -264,7 +293,22 @@ def main(
                     console.print("[dim]Project notes disabled (AGENT_NOTES=0).[/dim]")
                 continue
             if text == "/model" or text.startswith("/model "):
-                switch_model(cfg, text[6:], console)
+                name, fmt = _split_model_arg(text[6:])
+                if not name:
+                    console.print(f"[dim]Tool format: {cfg.tool_format}[/dim]")
+                switch_model(cfg, name, console)
+                if fmt:
+                    _set_format(cfg, agent, fmt)
+                continue
+            if text == "/format" or text.startswith("/format "):
+                fmt = text[7:].strip()
+                if not fmt:
+                    console.print(f"[dim]Tool format: {cfg.tool_format}. "
+                                  "Switch with /format xml|action.[/dim]")
+                elif fmt not in TOOL_FORMATS:
+                    console.print("[yellow]Usage: /format xml|action[/yellow]")
+                else:
+                    _set_format(cfg, agent, fmt)
                 continue
             if text.split(None, 1)[0] in ("/grammar", "/rephrase", "/tone", "/email", "/slack"):
                 # Split off the command word; the rest (which may begin on the next
@@ -321,7 +365,7 @@ def main(
                 unknown = text.split(None, 1)[0]
                 console.print(f"[yellow]Unknown command: {unknown}[/yellow]")
                 console.print("[dim]Commands: /chat /agent /cd /micro /analyze /review /debt /test-gen /doc /map /notes "
-                              "/skills /skill /model /clear /exit · writing: /grammar /rephrase "
+                              "/skills /skill /model /format /clear /exit · writing: /grammar /rephrase "
                               "/tone /email /slack"
                               "\nTo send a message starting with '/', rephrase it.[/dim]")
                 continue

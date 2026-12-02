@@ -626,7 +626,21 @@ class Agent:
     def set_mode(self, chat_only: bool) -> None:
         """Switch between agent mode (tools) and chat-only mode. Clears history."""
         self.chat_only = chat_only
+        self._format = self.cfg.tool_format  # the one the system prompt teaches
         self.messages: list[dict] = [{"role": "system", "content": self._system_prompt()}]
+
+    def sync_format(self) -> bool:
+        """Follow a change of cfg.tool_format. In agent mode that means a new system
+        prompt and no history: calls written in the old format would lead the model
+        back to it. Returns True if history was cleared."""
+        if self._format == self.cfg.tool_format:
+            return False
+        if self.chat_only:  # chat has no tool calls; /agent builds the prompt later
+            self._format = self.cfg.tool_format
+            return False
+        had_history = len(self.messages) > 1
+        self.set_mode(False)
+        return had_history
 
     def _system_prompt(self) -> str:
         if self.chat_only:
@@ -757,6 +771,9 @@ class Agent:
                 else:
                     console.print("[yellow]Try rephrasing, or run with AGENT_DEBUG=1 to see the "
                                   "raw response.[/yellow]")
+                if not self.chat_only and self.cfg.tool_format != "action":
+                    console.print("[yellow]If this model does it often, switch to the action "
+                                  "format: /format action[/yellow]")
                 return
 
             self.messages.append({"role": "assistant", "content": text})

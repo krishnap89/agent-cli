@@ -491,7 +491,8 @@ class AgentReplTest(ReplCase):
                 mock.patch("agent_cli.agent.console", self.console), \
                 mock.patch("agent_cli.agent.chat", self.chat), \
                 mock.patch("agent_cli.llm.chat", self.chat):
-            main.main(prompt=prompt, yes=False, model=None, base_url=None, workdir=self.a,
+            main.main(prompt=prompt, yes=False, model=None, base_url=None, tool_format=None,
+                      workdir=self.a,
                       check=False, chat_only=chat_only, show_map=None, init_notes=False,
                       review=None, version=False)
         return self.out.getvalue()

@@ -26,7 +26,7 @@ console = Console(emoji=False, highlight=False)
 
 MAX_RECENT = 10
 # Settings changed by a command that belong to the process, not to one folder
-SHARED_SETTINGS = ("model", "auto_test")
+SHARED_SETTINGS = ("model", "auto_test", "tool_format")
 
 S = TypeVar("S")  # a session: anything with a .cfg
 

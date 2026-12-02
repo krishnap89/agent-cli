@@ -25,7 +25,21 @@ containing `<tool_response>` (the stop string), must be sent as JSON with `<`
 written as `\u003c`, which the error tells the model.
 
 ## Action format
-For models that return nothing for the `<tool_call>` markup, set AGENT_TOOL_FORMAT=action.
+For models that return nothing for the `<tool_call>` markup, use the action format.
+Set AGENT_TOOL_FORMAT=action, start with `agent --format action`, or switch while
+running:
+
+    /format                     # show the current format
+    /format action              # switch now
+    /model nemotron action      # switch model and format together
+    /model qwen3-coder xml
+    /model gemma                # model only: the format stays
+
+Switching clears the agent history (like /chat and /agent), because calls written in
+the old format would lead the model back to it. The format, like the model, is the
+same in every /cd folder. When a model sends empty replies twice in the xml format,
+the agent suggests `/format action`.
+
 The model then writes `ACTION name key=value` lines and gets results back in an
 action-response block; the text the agent sends says "action" instead of "tool".
 

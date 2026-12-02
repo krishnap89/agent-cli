@@ -19,6 +19,9 @@ def parse_context_chars(value: str) -> int:
     return int(v)
 
 
+TOOL_FORMATS = ("xml", "action")
+
+
 @dataclass
 class Config:
     base_url: str = os.getenv("AGENT_BASE_URL", "http://localhost:8000/v1")
@@ -30,6 +33,7 @@ class Config:
     #               agent. Use it for models whose tool-call markup comes back
     #               empty (e.g. Nemotron returns null content for the XML form
     #               but follows the ACTION protocol reliably).
+    # Change it while running with /format or `/model <name> <format>`.
     tool_format: str = os.getenv("AGENT_TOOL_FORMAT", "xml")
     # Automatic model switching in the micro-agent loop: when on, each role runs
     # on the model mapped to its job instead of the single cfg.model. Off by

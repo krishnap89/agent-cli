@@ -23,9 +23,11 @@ project. See [Configuration](docs/configuration.md) for all settings.
     agent --chat                            # chat only: no tools, no file access
     agent -c "explain Python decorators"
     agent -u http://gpu-box:8000/v1 -m qwen -y "run the tests and fix failures"
+    agent -m nemotron --format action       # model that needs ACTION lines instead of <tool_call>
 
 In the REPL: /chat and /agent switch modes, /cd switches folder (see
-[Switching folders](docs/folders.md)), /clear resets, /exit quits.
+[Switching folders](docs/folders.md)), `/model <name> [xml|action]` switches model and
+tool-call format together (see [Tool calling](docs/tool-calling.md)), /clear resets, /exit quits.
 `agent` does not index the folder when it starts; run /map when you want the repo map.
 Multi-line: pasted text is kept together (press Enter on an empty line to send),
 or type """ on its own line to start and end a multi-line message.
