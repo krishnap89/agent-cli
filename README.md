@@ -24,9 +24,10 @@ project. See [Configuration](docs/configuration.md) for all settings.
     agent -c "explain Python decorators"
     agent -u http://gpu-box:8000/v1 -m qwen -y "run the tests and fix failures"
     agent -m nemotron --format action       # model that needs ACTION lines instead of <tool_call>
+    agent --format native                   # OpenAI-style function calling (tools / role "tool")
 
 In the REPL: /chat and /agent switch modes, /cd switches folder (see
-[Switching folders](docs/folders.md)), `/model <name> [xml|action]` switches model and
+[Switching folders](docs/folders.md)), `/model <name> [xml|action|native]` switches model and
 tool-call format together (see [Tool calling](docs/tool-calling.md)), /clear resets, /exit quits.
 `agent` does not index the folder when it starts; run /map when you want the repo map.
 Multi-line: pasted text is kept together (press Enter on an empty line to send),

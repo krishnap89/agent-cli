@@ -19,7 +19,7 @@ def parse_context_chars(value: str) -> int:
     return int(v)
 
 
-TOOL_FORMATS = ("xml", "action")
+TOOL_FORMATS = ("xml", "action", "native")
 
 
 @dataclass
@@ -33,6 +33,11 @@ class Config:
     #               agent. Use it for models whose tool-call markup comes back
     #               empty (e.g. Nemotron returns null content for the XML form
     #               but follows the ACTION protocol reliably).
+    #   "native" -> OpenAI-style function calling: tools go in the request's
+    #               `tools` field, calls come back as `tool_calls` and results
+    #               go back as role "tool" messages. Needs a server with a tool
+    #               parser (vLLM --enable-auto-tool-choice, llama.cpp --jinja,
+    #               OpenAI, ...). A <tool_call> written as text still works.
     # Change it while running with /format or `/model <name> <format>`.
     tool_format: str = os.getenv("AGENT_TOOL_FORMAT", "xml")
     # Automatic model switching in the micro-agent loop: when on, each role runs
@@ -156,6 +161,21 @@ Rules:
 - Keep the final answer short: what you changed and why.
 """
 
+
+# Used when cfg.tool_format == "native": the tools are sent in the request's
+# `tools` field, so the prompt neither lists them nor teaches a call syntax.
+NATIVE_SYSTEM_PROMPT = """You are a coding agent running in the user's terminal.
+Your working directory is the project root. Use paths relative to it.
+
+# Tools
+Use the tools you are given through function calling.
+
+Rules:
+- You may make one or more tool calls in a reply, then wait for their results.
+- Never guess what a tool will return.
+- When the task is done, reply normally with NO tool call. That ends your turn.
+
+""" + SYSTEM_PROMPT[SYSTEM_PROMPT.index("{repo_map_section}"):]
 
 # Used when cfg.tool_format == "action": a plain-prose tool protocol for models
 # that return empty content for the <tool_call> XML form (e.g. Nemotron). The

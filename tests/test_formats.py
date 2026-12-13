@@ -12,6 +12,7 @@ from tests import test_folders
 def test_split_model_arg():
     assert main._split_model_arg(" qwen action") == ("qwen", "action")
     assert main._split_model_arg("qwen xml") == ("qwen", "xml")
+    assert main._split_model_arg("gpt native") == ("gpt", "native")
     assert main._split_model_arg("qwen") == ("qwen", None)
     assert main._split_model_arg("action") == ("action", None)  # a model called action
     assert main._split_model_arg("") == ("", None)

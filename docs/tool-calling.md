@@ -1,5 +1,9 @@
 # Tool calling
 
+There are three formats: `xml` (the default) and `action` are written as text, so
+they need no server support; `native` uses the server's OpenAI-style function
+calling.
+
 ## How tool calling works without server support
 Tool calls are read from three places, so they work whatever the server does:
 the text (`<tool_call>{json}</tool_call>`, or the XML form newer Qwen models use:
@@ -23,6 +27,27 @@ content, commands) is never run as a call. The `<function=...>` form needs every
 closing tag and can't carry call tags inside a value; such content, and anything
 containing `<tool_response>` (the stop string), must be sent as JSON with `<`
 written as `\u003c`, which the error tells the model.
+
+## Native format
+`xml` and `action` work with any server because the calls are plain text. When the
+server has its own tool parser (OpenAI, vLLM with `--enable-auto-tool-choice`,
+llama.cpp with `--jinja`, ...) you can use OpenAI-style function calling instead:
+set AGENT_TOOL_FORMAT=native, start with `agent --format native`, or run
+`/format native` (or `/model <name> native`).
+
+- The tools go in the request's `tools` field (with `tool_choice: "auto"`), so the
+  system prompt neither lists them nor teaches a call syntax.
+- The model's calls come back as `tool_calls`. They are kept in the history with
+  their ids, and each result goes back as a `{"role": "tool", "tool_call_id": ...}`
+  message.
+- A call the server leaves in the text (`<tool_call>...</tool_call>`) still runs: it
+  is given an id and stored as a native call, so the history stays valid.
+- Arguments that are not valid JSON are answered with an error on that call's id,
+  so the model can send the call again.
+- If the server answers 400 because it has no tool support, the agent tells you to
+  switch back with `/format xml` or `/format action`.
+
+The terminal shows calls the same way in every format.
 
 ## Action format
 For models that return nothing for the `<tool_call>` markup, use the action format.

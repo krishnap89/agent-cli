@@ -84,7 +84,7 @@ def main(
     model: Optional[str] = typer.Option(None, "--model", "-m"),
     base_url: Optional[str] = typer.Option(None, "--base-url", "-u", help="OpenAI-compatible endpoint"),
     tool_format: Optional[str] = typer.Option(
-        None, "--format", "-f", help="Tool-call format: xml or action (default AGENT_TOOL_FORMAT)."),
+        None, "--format", "-f", help="Tool-call format: xml, action or native (default AGENT_TOOL_FORMAT)."),
     workdir: Path = typer.Option(Path.cwd(), "--dir", "-d"),
     check: bool = typer.Option(False, "--check", help="Test the server and list models."),
     chat_only: bool = typer.Option(False, "--chat", "-c", help="Chat only: no tools, no file access."),
@@ -304,9 +304,9 @@ def main(
                 fmt = text[7:].strip()
                 if not fmt:
                     console.print(f"[dim]Tool format: {cfg.tool_format}. "
-                                  "Switch with /format xml|action.[/dim]")
+                                  f"Switch with /format {'|'.join(TOOL_FORMATS)}.[/dim]")
                 elif fmt not in TOOL_FORMATS:
-                    console.print("[yellow]Usage: /format xml|action[/yellow]")
+                    console.print(f"[yellow]Usage: /format {'|'.join(TOOL_FORMATS)}[/yellow]")
                 else:
                     _set_format(cfg, agent, fmt)
                 continue

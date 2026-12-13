@@ -19,9 +19,10 @@ from typing import Callable, List, Optional
 import typer
 
 from . import redact
-from .agent import (THINK_RE, parse_action_calls, parse_tool_calls, render_tool_docs,
-                    response_tag, strip_thinking)
-from .config import ACTION_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT, SYSTEM_PROMPT, Config
+from .agent import (THINK_RE, native_tool_specs, parse_action_calls, parse_tool_calls,
+                    render_tool_docs, response_tag, strip_thinking)
+from .config import (ACTION_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT, NATIVE_SYSTEM_PROMPT,
+                     SYSTEM_PROMPT, Config)
 from .llm import CUT_OFF_REASONS, _parse_full, clean_content, iter_stream_events, list_models, open_stream
 from .version import VERSION_OPTION
 
@@ -37,8 +38,13 @@ class ClientGone(Exception):
 
 
 def defaults(cfg: Config) -> dict:
-    template = ACTION_SYSTEM_PROMPT if cfg.tool_format == "action" else SYSTEM_PROMPT
+    template = {"action": ACTION_SYSTEM_PROMPT,
+                "native": NATIVE_SYSTEM_PROMPT}.get(cfg.tool_format, SYSTEM_PROMPT)
     agent = template.format(tool_docs=render_tool_docs(cfg), repo_map_section="")
+    agent_preset = {"system": agent, "stop": f"<{response_tag(cfg)}>"}
+    if cfg.tool_format == "native":  # the tools travel in the request, not the prompt
+        agent_preset["extra"] = json.dumps({"tools": native_tool_specs(cfg),
+                                            "tool_choice": "auto"})
     return {
         "base_url": redact.mask_for_log(cfg.workdir, cfg.base_url),
         "model": cfg.model,
@@ -53,7 +59,7 @@ def defaults(cfg: Config) -> dict:
         "presets": {
             "none": {"system": "", "stop": ""},
             "chat": {"system": CHAT_SYSTEM_PROMPT, "stop": ""},
-            "agent": {"system": agent, "stop": f"<{response_tag(cfg)}>"},
+            "agent": agent_preset,
         },
     }
 
@@ -171,7 +177,7 @@ def run(cfg: Config, messages: list, stop: List[str], send: Callable[[dict], Non
                     elif kind == "thinking":
                         reasoning += value
                     else:
-                        index, name, args = value
+                        index, name, args = value[:3]
                         slot = slots.setdefault(index if index is not None else len(slots),
                                                 {"name": "", "arguments": ""})
                         slot["name"] += name or ""

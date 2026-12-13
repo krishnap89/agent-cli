@@ -21,7 +21,7 @@ the environment and from the first `.env` found: `./.env`, else
 | `AGENT_THINKING` | unset | unset = server default, `0` = Qwen3 thinking off, `1` = on |
 | `AGENT_SHOW_THINKING` | `1` | show a one-line gist of the model's reasoning before each reply |
 | `AGENT_KEEP_SPECIAL_TOKENS` | `1` | sends vLLM `skip_special_tokens: false`, so Qwen's `<tool_call>` markup isn't stripped; set `0` for servers that reject it |
-| `AGENT_TOOL_FORMAT` | `xml` | `action` for models that return nothing for `<tool_call>` markup; `--format`, `/format` or `/model <name> <format>` change it while running ([Tool calling](tool-calling.md)) |
+| `AGENT_TOOL_FORMAT` | `xml` | `action` for models that return nothing for `<tool_call>` markup, `native` for OpenAI-style function calling; `--format`, `/format` or `/model <name> <format>` change it while running ([Tool calling](tool-calling.md)) |
 | `AGENT_EXTRA_BODY` | unset | JSON merged into every request, e.g. `'{"top_p": 0.8}'` |
 
 ## Several models

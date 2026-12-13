@@ -104,7 +104,7 @@ class Reply:
         self.finish_reason = finish_reason  # "stop", "length", "tool_calls", ...
         self.reasoning = reasoning          # thinking text, if the server splits it out
         # Native tool calls, if the server's tool parser extracted them:
-        # [{"name": str, "arguments": dict or str}]
+        # [{"id": str, "name": str, "arguments": dict or str}] ("id" may be "")
         self.tool_calls = tool_calls or []
         # The server's token counts ({} if it sent none) and, for a streamed
         # reply, seconds from the first token to the last (None if unknown).
@@ -120,7 +120,8 @@ def _headers(cfg: Config) -> dict:
 
 
 def build_payload(cfg: Config, messages: list, stop: Optional[List[str]] = None,
-                  stream: Optional[bool] = None, temperature: Optional[float] = None) -> dict:
+                  stream: Optional[bool] = None, temperature: Optional[float] = None,
+                  tools: Optional[list] = None) -> dict:
     """Build the /chat/completions request body, honoring every Config option.
 
     web.py and llm.chat share this so request options can't drift between them.
@@ -134,6 +135,9 @@ def build_payload(cfg: Config, messages: list, stop: Optional[List[str]] = None,
     }
     if stop:
         payload["stop"] = stop
+    if tools:  # native function calling (tool_format "native")
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     if payload["stream"] and cfg.usage:
         payload["stream_options"] = {"include_usage": True}
     if cfg.keep_special_tokens:
@@ -167,21 +171,23 @@ def chat(
     on_retry: Optional[Callable[[str, int, float], None]] = None,
     temperature: Optional[float] = None,
     tool_format: str = "",
+    tools: Optional[list] = None,
 ) -> Reply:
     """POST to {base_url}/chat/completions and return the reply, retrying on gateway errors.
 
-    tool_format: pass it only if the reply will be parsed for tool calls."""
+    tool_format: pass it only if the reply will be parsed for tool calls.
+    tools: OpenAI-style tool definitions, sent for native function calling."""
     messages, counts = _masked(cfg, messages)
     attempts = cfg.retries + 1
     for attempt in range(1, attempts + 1):
         try:
             try:
-                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format)
+                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools)
             except LLMError as e:
                 if not _rejects_usage(cfg, e):
                     raise
                 cfg.usage = False  # this server won't take it: stop asking
-                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format)
+                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools)
             redact.report_counts(counts)
             return reply
         except _Retryable as e:
@@ -213,9 +219,10 @@ def _masked(cfg: Config, messages: list):
 
 
 def _chat_once(cfg: Config, messages: list, stop, on_progress: ProgressFn,
-               temperature: Optional[float] = None, tool_format: str = "") -> Reply:
+               temperature: Optional[float] = None, tool_format: str = "",
+               tools: Optional[list] = None) -> Reply:
     url = cfg.base_url.rstrip("/") + "/chat/completions"
-    payload = build_payload(cfg, messages, stop=stop, temperature=temperature)
+    payload = build_payload(cfg, messages, stop=stop, temperature=temperature, tools=tools)
 
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(), headers=_headers(cfg), method="POST"
@@ -250,7 +257,8 @@ def iter_stream_events(cfg: Config, resp):
     Each event is one of:
       ("content", text)   a piece of the reply
       ("thinking", text)  a piece of the model's reasoning
-      ("tool", (index, name_delta, args_delta))  a tool-call delta
+      ("tool", (index, name_delta, args_delta, id))  a tool-call delta; id is
+                          the call's id, or None in the deltas that don't carry it
       ("finish", reason)  the finish_reason for a choice
       ("usage", dict)     token counts, sent after the reply if asked for
 
@@ -271,7 +279,7 @@ def iter_stream_events(cfg: Config, resp):
         for index, un in tool_un.items():
             rest = un.flush()
             if rest:
-                yield ("tool", (index, None, rest))
+                yield ("tool", (index, None, rest, None))
 
     for raw in resp:
         line = raw.decode("utf-8", errors="replace").strip()
@@ -308,7 +316,7 @@ def iter_stream_events(cfg: Config, resp):
                     args = tool_un.setdefault(index, redact.StreamUnmasker(red, json_mode=True)).feed(args)
                 elif args is not None:
                     args = red.unmask_arguments(args)
-                yield ("tool", (index, fn.get("name"), args))
+                yield ("tool", (index, fn.get("name"), args, tc.get("id")))
             if choice.get("finish_reason"):
                 yield from flush()
                 yield ("finish", choice["finish_reason"])
@@ -321,7 +329,7 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
     """Accumulate the shared stream events into a finished Reply."""
     content, reasoning, finish = [], [], ""
     n_content = n_reasoning = 0
-    tools = {}  # index -> {"name": str, "arguments": str}, built up from deltas
+    tools = {}  # index -> {"id": str, "name": str, "arguments": str}, built up from deltas
     done = False
     usage: dict = {}
     first = last = None  # times of the first and last generated piece
@@ -349,9 +357,10 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
             if on_progress:
                 on_progress("thinking", n_reasoning)
         elif kind == "tool":
-            index, name, args = value
+            index, name, args, call_id = value
             slot = tools.setdefault(index if index is not None else len(tools),
-                                    {"name": "", "arguments": ""})
+                                    {"id": "", "name": "", "arguments": ""})
+            slot["id"] = slot["id"] or call_id or ""
             slot["name"] += name or ""
             if isinstance(args, dict):
                 slot["arguments"] = args
@@ -383,7 +392,8 @@ def _parse_full(cfg: Config, data: dict, tool_format: str = "") -> Reply:
             content=red.unmask_text(msg.get("content") or ""),
             finish_reason=choice.get("finish_reason") or "",
             reasoning=red.unmask_text(msg.get("reasoning_content") or msg.get("reasoning") or ""),
-            tool_calls=[{"name": (tc.get("function") or {}).get("name", ""),
+            tool_calls=[{"id": tc.get("id") or "",
+                         "name": (tc.get("function") or {}).get("name", ""),
                          "arguments": red.unmask_arguments(
                              (tc.get("function") or {}).get("arguments", ""))}
                         for tc in msg.get("tool_calls") or []],

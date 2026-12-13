@@ -227,6 +227,7 @@ $("preset").onchange = () => {
   if (!preset) return;
   $("system").value = preset.system;
   $("stop").value = preset.stop;
+  if (preset.extra !== undefined) $("extra_body").value = preset.extra;
 };
 $("available").onchange = () => {
   const names = $("models").value.split(",").map(name => name.trim()).filter(Boolean);

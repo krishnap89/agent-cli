@@ -6,8 +6,8 @@ from rich.console import Console
 from rich.markdown import Markdown
 
 from .checks import relative_paths
-from .config import (ACTION_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT, REPO_MAP_SECTION,
-                     Config, SYSTEM_PROMPT)
+from .config import (ACTION_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT, NATIVE_SYSTEM_PROMPT,
+                     REPO_MAP_SECTION, Config, SYSTEM_PROMPT)
 from .llm import ACTION_BLOCK, CUT_OFF_REASONS, XML_CALL, XML_LITERAL, LLMError, chat
 from .mathtext import plain_math
 from .notes import load_notes
@@ -114,16 +114,27 @@ def response_tag(cfg: Config) -> str:
     return "action_response" if cfg.tool_format == "action" else "tool_response"
 
 
-def render_tool_docs(cfg=None) -> str:
-    """Turn the JSON schemas into prompt text the model can read.
-
-    The read-only Jira tools are appended only when Jira is configured, so the
-    model isn't told about tools it can't use."""
+def _schemas(cfg=None) -> list:
+    """The tools the model may use. The read-only Jira tools are added only when
+    Jira is configured, so the model isn't told about tools it can't use."""
     schemas = list(TOOL_SCHEMAS)
     if cfg is not None and is_jira_configured(cfg):
         schemas += JIRA_TOOL_SCHEMAS
+    return schemas
+
+
+def native_tool_specs(cfg=None) -> list:
+    """The tools as OpenAI-style definitions, for the request's `tools` field."""
+    return [{"type": "function",
+             "function": {"name": t["name"], "description": t["description"],
+                          "parameters": t["input_schema"]}}
+            for t in _schemas(cfg)]
+
+
+def render_tool_docs(cfg=None) -> str:
+    """Turn the JSON schemas into prompt text the model can read."""
     docs = []
-    for t in schemas:
+    for t in _schemas(cfg):
         props = t["input_schema"].get("properties", {})
         required = set(t["input_schema"].get("required", []))
         params = ", ".join(
@@ -621,6 +632,7 @@ class Agent:
         self.cfg = cfg
         self.tools = Tools(cfg)
         self._map_text = ""  # stays empty until /map: startup never indexes
+        self._call_seq = 0  # numbers the ids given to native calls that came without one
         self.set_mode(chat_only)
 
     def set_mode(self, chat_only: bool) -> None:
@@ -646,8 +658,8 @@ class Agent:
         if self.chat_only:
             system = CHAT_SYSTEM_PROMPT
         else:
-            template = (ACTION_SYSTEM_PROMPT if self.cfg.tool_format == "action"
-                        else SYSTEM_PROMPT)
+            template = {"action": ACTION_SYSTEM_PROMPT,
+                        "native": NATIVE_SYSTEM_PROMPT}.get(self.cfg.tool_format, SYSTEM_PROMPT)
             system = template.format(
                 tool_docs=render_tool_docs(self.cfg),
                 repo_map_section=self._repo_map_section(),
@@ -687,6 +699,8 @@ class Agent:
         started = time.monotonic()
         tool_count = 0
         self._usage = TurnUsage()
+        native = self.cfg.tool_format == "native" and not self.chat_only
+        tool_specs = native_tool_specs(self.cfg) if native else None
         for _ in range(self.cfg.max_turns):
             try:
                 with console.status("[dim]waiting for model...[/dim]") as status:
@@ -701,9 +715,13 @@ class Agent:
                     stop = None if self.chat_only else [f"<{response_tag(self.cfg)}>"]
                     reply = chat(self.cfg, self.messages, stop=stop,
                                  on_progress=progress, on_retry=retry,
-                                 tool_format="" if self.chat_only else self.cfg.tool_format)
+                                 tool_format="" if self.chat_only else self.cfg.tool_format,
+                                 tools=tool_specs)
             except LLMError as e:
                 console.print(f"[red]{safe_markup(str(e))}[/red]")
+                if native and str(e).startswith(("HTTP 400", "HTTP 422")) and "tool" in str(e).lower():
+                    console.print("[yellow]The server may not support native tool calling. "
+                                  "Switch with /format xml or /format action.[/yellow]")
                 self.messages.pop() if self.messages[-1]["role"] == "user" else None
                 return
             self._usage.add(reply)
@@ -713,8 +731,25 @@ class Agent:
                 if gist:
                     console.print(f"[dim]\N{THOUGHT BALLOON} {safe_markup(gist)}[/dim]")
             cut_off = reply.finish_reason in CUT_OFF_REASONS
+            native_msg = None  # the assistant message, in native format
             if self.chat_only:  # no tools: show everything as-is
                 calls, errors, visible = [], [], text
+            elif native:
+                # The server's calls, plus any the model wrote as text (a server
+                # without a tool parser, or a model that falls back to its own
+                # markup). Text calls get ids too, so all results go back as
+                # role "tool" messages.
+                calls, errors = parse_tool_calls(text, cut_off)
+                visible = _CALL_MARKUP_RE.sub("", text).strip()
+                calls = [dict(c, id=self._next_call_id()) for c in calls]
+                calls += self._native_calls(reply.tool_calls)
+                native_msg = {"role": "assistant", "content": visible if calls else text}
+                if calls:
+                    native_msg["tool_calls"] = [
+                        {"id": c["id"], "type": "function",
+                         "function": {"name": c["name"],
+                                      "arguments": c.get("raw") or json.dumps(c["arguments"])}}
+                        for c in calls]
             elif self.cfg.tool_format == "action":
                 calls, errors = parse_action_calls(text, cut_off)
                 # Hide the ACTION lines (and their blocks) from the visible
@@ -727,13 +762,14 @@ class Agent:
                     # The server's own tool parser took the call out of the text.
                     # Use it, and write it back as text so the history stays in
                     # the format the system prompt teaches.
-                    native, native_errors = self._from_native(reply.tool_calls)
-                    calls += native
-                    errors += native_errors
+                    server_calls, server_errors = self._from_native(reply.tool_calls)
+                    calls += server_calls
+                    errors += server_errors
                     text = (text + "\n" + "\n".join(
-                        "<tool_call>\n" + json.dumps(c) + "\n</tool_call>" for c in native)).strip()
+                        "<tool_call>\n" + json.dumps(c) + "\n</tool_call>"
+                        for c in server_calls)).strip()
 
-            if not text and not errors:
+            if not text and not errors and not calls:
                 # Empty reply: explain why instead of returning silently.
                 if reply.finish_reason == "length":
                     console.print(
@@ -753,6 +789,10 @@ class Agent:
                         nudge = (("You only thought about what to do. Now do it: "
                                   if thought_only else "You sent an empty reply. ")
                                  + "Write an ACTION line, or give the final answer.")
+                    elif native:
+                        nudge = (("You only thought about what to do. Now do it: "
+                                  if thought_only else "You sent an empty reply. ")
+                                 + "Call a tool, or give the final answer.")
                     elif thought_only:
                         nudge = ("You only thought about what to do. Now do it: write the tool "
                                  "call in the <tool_call> format, or give the final answer.")
@@ -771,12 +811,15 @@ class Agent:
                 else:
                     console.print("[yellow]Try rephrasing, or run with AGENT_DEBUG=1 to see the "
                                   "raw response.[/yellow]")
-                if not self.chat_only and self.cfg.tool_format != "action":
+                if native:
+                    console.print("[yellow]If this model does it often, try the text formats: "
+                                  "/format xml or /format action[/yellow]")
+                elif not self.chat_only and self.cfg.tool_format != "action":
                     console.print("[yellow]If this model does it often, switch to the action "
                                   "format: /format action[/yellow]")
                 return
 
-            self.messages.append({"role": "assistant", "content": text})
+            self.messages.append(native_msg or {"role": "assistant", "content": text})
             if visible:
                 show(visible)
             if cut_off:
@@ -798,6 +841,9 @@ class Agent:
                                f"ACTION write_file path=<path>\n{CONTENT_OPEN}\n"
                                f"<full content>\n{CONTENT_CLOSE}\n"
                                "Do not print the content again outside the block.")
+                    elif native:
+                        how = ("Call the write_file tool now, with the full content in its "
+                               "`content` argument. Do not print the content again.")
                     else:
                         how = ("Emit a single write_file tool call now, with the full content "
                                "in the tool call's `content` field, in the <tool_call> format. "
@@ -811,6 +857,16 @@ class Agent:
                 self._print_footer(started, tool_count, self._token_line())
                 return  # plain answer = done
 
+            if native:
+                for c in calls:
+                    output = f"Error: {c['error']}" if "error" in c else self._exec_tool(c)
+                    self.messages.append({"role": "tool", "tool_call_id": c["id"],
+                                          "content": output})
+                if errors:  # text calls that could not be read have no id to answer
+                    self.messages.append({"role": "user", "content": "\n".join(
+                        self._wrap_result(f"Error: {e}") for e in errors)})
+                tool_count += sum("error" not in c for c in calls)
+                continue
             results = [self._run_tool(c) for c in calls]
             results += [self._wrap_result(f"Error: {e}") for e in errors]
             tool_count += len(calls)
@@ -852,6 +908,35 @@ class Agent:
             calls.append({"name": tc["name"], "arguments": args})
         return calls, errors
 
+    def _next_call_id(self) -> str:
+        self._call_seq += 1
+        return f"call_{self._call_seq}"
+
+    def _native_calls(self, tool_calls: list) -> list[dict]:
+        """Native calls with their ids. One whose arguments don't parse keeps its
+        id and gets an "error", so its tool message can say what went wrong."""
+        calls = []
+        for tc in tool_calls:
+            call = {"id": tc.get("id") or self._next_call_id(),
+                    "name": str(tc.get("name") or ""), "arguments": {}}
+            args = tc.get("arguments") or {}
+            if isinstance(args, str):
+                call["raw"] = args
+                try:
+                    args = json.loads(args) if args.strip() else {}
+                except json.JSONDecodeError as e:
+                    call["error"] = (f"Could not parse arguments of {call['name'] or '?'} "
+                                     f"({e}): {args[:200]}")
+            if "error" not in call:
+                if not call["name"]:
+                    call["error"] = "A tool call had no tool name."
+                elif not isinstance(args, dict):
+                    call["error"] = f"Arguments of {call['name']} must be a JSON object."
+                else:
+                    call["arguments"] = args
+            calls.append(call)
+        return calls
+
     # Color tool calls by what they do, so the eye parses the stream faster:
     # reads/search are safe (cyan), writes mutate files (yellow), commands run
     # arbitrary shell (magenta).
@@ -861,6 +946,11 @@ class Agent:
     }
 
     def _run_tool(self, call: dict) -> str:
+        """Run a call and wrap its result for a text format."""
+        return self._wrap_result(f"[{call['name']}]\n{self._exec_tool(call)}")
+
+    def _exec_tool(self, call: dict) -> str:
+        """Run a call, show it, and return its output (or the error)."""
         name, args = str(call["name"]), call["arguments"]
         color = self._TOOL_COLORS.get(name, "cyan")
         console.print(f"[{color}]> {safe_markup(name)}[/{color}] [dim]{safe_markup(json.dumps(args)[:120])}[/dim]")
@@ -875,7 +965,7 @@ class Agent:
             console.print(f"[red]{safe_markup(output)}[/red]")
         else:
             console.print(f"  [dim]{safe_markup(self._summarize(name, output))}[/dim]")
-        return self._wrap_result(f"[{name}]\n{output}")
+        return output
 
     def _wrap_result(self, body: str) -> str:
         tag = response_tag(self.cfg)

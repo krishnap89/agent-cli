@@ -12,9 +12,21 @@ import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from typing import Callable, List, Optional, Union
 
-# A script entry is either a plain string (the assistant reply) or a callable
-# that receives (messages: list[dict]) -> str.
-ScriptEntry = Union[str, Callable[[List[dict]], str]]
+# A script entry is either a plain string (the assistant reply), a dict with
+# "content" and native "tool_calls" ([{"id", "name", "arguments"}]), or a
+# callable that receives (messages: list[dict]) and returns either of those.
+ScriptEntry = Union[str, dict, Callable[[List[dict]], Union[str, dict]]]
+
+
+def _native(reply):
+    """(content, OpenAI-style tool_calls or None) of a script reply."""
+    if isinstance(reply, dict):
+        calls = [{"id": c.get("id", f"call_{i}"), "type": "function",
+                  "function": {"name": c["name"], "arguments": c["arguments"]
+                               if isinstance(c["arguments"], str) else json.dumps(c["arguments"])}}
+                 for i, c in enumerate(reply.get("tool_calls") or [])]
+        return reply.get("content") or "", calls or None
+    return reply, None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -69,11 +81,15 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(reply_text)
 
-    def _send_json(self, text: str):
+    def _send_json(self, text):
+        text, calls = _native(text)
+        message = {"role": "assistant", "content": text}
+        if calls:
+            message["tool_calls"] = calls
         body = json.dumps({
             "choices": [{
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": "tool_calls" if calls else "stop",
             }]
         }).encode()
         self.send_response(200)
@@ -81,10 +97,19 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_stream(self, text: str, usage: bool = False):
+    def _send_stream(self, text, usage: bool = False):
+        text, calls = _native(text)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        for i, c in enumerate(calls or []):  # as OpenAI does: id and name, then arguments
+            first = {"index": i, "id": c["id"], "type": "function",
+                     "function": {"name": c["function"]["name"], "arguments": ""}}
+            rest = {"index": i, "function": {"arguments": c["function"]["arguments"]}}
+            for delta in (first, rest):
+                chunk = json.dumps({"choices": [{"delta": {"tool_calls": [delta]},
+                                                 "finish_reason": None}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode())
         # Send the whole text as one chunk for simplicity
         chunk = json.dumps({
             "choices": [{
@@ -97,7 +122,7 @@ class _Handler(BaseHTTPRequestHandler):
         done_chunk = json.dumps({
             "choices": [{
                 "delta": {},
-                "finish_reason": "stop",
+                "finish_reason": "tool_calls" if calls else "stop",
             }]
         })
         self.wfile.write(f"data: {done_chunk}\n\n".encode())
