@@ -7,8 +7,9 @@ starts it and talks JSON-RPC on its stdin and stdout. Your model server and ever
 
 What you get:
 
-- **Two modes**, picked in the editor's chat: **Code** (the default) edits files,
-  **Ask** only answers.
+- **Three modes**, picked in the editor's chat: **Code** (the default) edits files,
+  **Ask** only answers, and **Agent** works through a task with tools, as `agent`
+  does in the terminal. See [Agent mode](#agent-mode).
 - **Streamed answers**, with the model's thinking shown apart, where the editor
   shows thoughts.
 - **Each edit is a diff you approve.** Every SEARCH/REPLACE block becomes a tool
@@ -20,10 +21,58 @@ What you get:
   whether to add them.
 - **Stop** cancels the turn, including a pending approval.
 
+## Agent mode
+
+Agent mode runs the same tool loop as `agent` in the terminal, in the session's
+folder and with the tool-call format set by `AGENT_TOOL_FORMAT` (`xml`, `action` or
+`native`). See [Tool calling](tool-calling.md). Each tool the model runs is shown
+as a tool call:
+
+| Tool | Shown as | Example title |
+|---|---|---|
+| `read_file`, `list_dir`, `outline`, `repo_map`, `dependency_graph` | read | Read LoginViewModel.kt:40-80 |
+| `search` | search | Search 'fun login' |
+| `run_command` | execute | Run ./gradlew test |
+| `write_file`, `edit_file`, `apply_patch` | edit, with a diff | Edit LoginViewModel.kt |
+| `jira_issue`, `jira_search` | fetch | Jira PROJ-123 |
+| `todo` | the plan, not a tool call | |
+
+Reads and edits carry the file's location, so the editor can jump to the line.
+Long output shows its start and end, with the middle left out. The model still
+gets up to 8,000 characters, as in the terminal.
+
+**Permissions.** Reads and searches never ask. Every command and every edit asks,
+with the diff shown first for edits:
+
+- **Allow** runs it this once.
+- **Always allow** stops asking for the rest of the session. For edits it covers
+  all edits. For a command it covers the same program, the first word
+  (`./gradlew` allows any `./gradlew ...`). A command with shell operators (`;`,
+  `&&`, `|`, redirections, `$(...)`) is remembered only as that exact command, so
+  allowing `cd app && ./gradlew test` never allows `cd app && rm ...`.
+- **Reject** skips it. The model is told the user declined, and goes on.
+
+**Files.** `read_file` and the edit tools read the editor's buffers, unsaved
+changes included, and edits are written through the editor, when it offers that.
+`search`, `outline` and the repo map read the files on disk. Files you attach to
+the prompt are named in it, and the model reads them itself.
+
+**Commands** stream their output into the tool call while they run, and time out
+after 120 seconds. **Stop** kills the running command and everything it started,
+and ends the turn. The model is told on the next prompt that the turn was
+cancelled. A turn that reaches `AGENT_MAX_TURNS` model calls (default 30) stops
+with the editor's "max turn requests" reason.
+
+Agent mode has a history of its own: switching between Agent and Code or Ask
+keeps each history, but they don't see each other's.
+
+## Not available
+
 Not available here: slash commands (`/undo`, `/review`, `/test-gen`, ...),
 images, reopening old sessions, and MCP servers passed by the editor (ignored).
-Lint, compile checks and tests run after edits as usual. See
-[Automatic checks](checks.md).
+In Code mode, lint, compile checks and tests run after edits as usual. See
+[Automatic checks](checks.md). In Agent mode the model runs them itself, with
+`run_command`.
 
 ## Install
 

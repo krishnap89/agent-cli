@@ -324,6 +324,22 @@ class Tools:
         lines = text.replace("\r\n", "\n").split("\n")
         return lines[:-1] if lines[-1] == "" else lines
 
+    # ---- file and shell access: a front end (ACP) can route these elsewhere ----
+
+    def _read(self, p: Path, errors: str = "strict") -> str:
+        """A file's text as the tools see it."""
+        return p.read_text(encoding="utf-8", errors=errors)
+
+    def _write(self, p: Path, text: str) -> None:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def _shell(self, command: str) -> subprocess.CompletedProcess:
+        """Run an approved command. Raises subprocess.TimeoutExpired after 120 s."""
+        with running(command, self.ui):
+            return subprocess.run(command, shell=True, cwd=self.root,
+                                  capture_output=True, text=True, timeout=120)
+
     def run(self, name: str, args: dict) -> str:
         fn = getattr(self, f"t_{name}", None)
         if fn is None:
@@ -342,7 +358,7 @@ class Tools:
         return "\n".join(f"{e.name}/" if e.is_dir() else e.name for e in entries) or "(empty)"
 
     def t_read_file(self, path: str, start_line: int = None, end_line: int = None) -> str:
-        lines = self._resolve_sendable(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = self._read(self._resolve_sendable(path), errors="replace").splitlines()
         total = len(lines)
         max_lines = 400
         start = max(int(start_line or 1), 1)
@@ -372,25 +388,24 @@ class Tools:
     def t_write_file(self, path: str, content: str) -> str:
         p = self._resolve_sendable(path)
         existed = p.exists()
-        old = p.read_text(encoding="utf-8", errors="replace") if existed else ""
+        old = self._read(p, errors="replace") if existed else ""
         plain = self._show_diff(path, old, content)
         if not self._confirm(f"write {path} ({len(content)} chars)", plain):
             return "User denied the write."
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        self._write(p, content)
         self.last_diffs = [self._diff_entry(p, old if existed else None, content)]
         return f"Wrote {path}"
 
     def t_edit_file(self, path: str, old_str: str, new_str: str) -> str:
         p = self._resolve_sendable(path)
-        text = p.read_text(encoding="utf-8")
+        text = self._read(p)
         count = text.count(old_str)
         if count != 1:
             raise ToolError(f"old_str found {count} times in {path}; it must be unique.")
         plain = self._show_diff(path, text, text.replace(old_str, new_str))
         if not self._confirm(f"edit {path}", plain):
             return "User denied the edit."
-        p.write_text(text.replace(old_str, new_str), encoding="utf-8")
+        self._write(p, text.replace(old_str, new_str))
         self.last_diffs = [self._diff_entry(p, text, text.replace(old_str, new_str))]
         return f"Edited {path}"
 
@@ -413,7 +428,7 @@ class Tools:
             p = self._resolve_sendable(path)
             if p not in pending:
                 if p.exists():
-                    originals[p] = pending[p] = p.read_text(encoding="utf-8")
+                    originals[p] = pending[p] = self._read(p)
                 else:
                     originals[p] = None
                     pending[p] = None  # not yet created
@@ -444,8 +459,7 @@ class Tools:
             return "User denied the patch."
         # Phase 2: all edits validated — write.
         for p, text in pending.items():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
+            self._write(p, text)
         self.last_diffs = [self._diff_entry(p, originals[p], text) for p, text in pending.items()]
         created = sorted(rel for rel, is_new in plan if is_new)
         changed = sorted(f for f in files if f not in created)
@@ -589,11 +603,7 @@ class Tools:
         if not self._confirm(f"run `{command}`"):
             return "User denied the command."
         try:
-            with running(command, self.ui):
-                r = subprocess.run(
-                    command, shell=True, cwd=self.root,
-                    capture_output=True, text=True, timeout=120,
-                )
+            r = self._shell(command)
         except subprocess.TimeoutExpired:
             return "Command timed out after 120s."
         out = f"exit code: {r.returncode}\n--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}"

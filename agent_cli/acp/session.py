@@ -1,6 +1,7 @@
-"""One ACP session: a Coder for the session's cwd, driven by AcpUI.
+"""One ACP session: a Coder (ask, code) and an Agent (agent) for the session's
+cwd, driven by AcpUI.
 
-session/prompt runs Coder.send in a worker thread, so the protocol keeps being
+session/prompt runs Coder.send or Agent.ask in a worker thread, so the protocol keeps being
 read while the turn runs (permission answers, file contents, session/cancel).
 The model sees repo-relative paths, as in the terminal; the client gets
 absolute ones.
@@ -18,16 +19,22 @@ from ..coder import Coder, Refusal
 from ..config import Config
 from .. import textfile
 from .transport import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Pending, RpcError
+from .agent import AcpAgent
 from .ui import PERMISSION_OPTIONS, AcpUI, TurnCancelled
 
 MODES = [
     {"id": "ask", "name": "Ask", "description": "Answer questions about the code; no edits"},
     {"id": "code", "name": "Code", "description": "Make changes, asking before each edit"},
+    {"id": "agent", "name": "Agent",
+     "description": "Work with tools: read, search, run commands and edit, asking before "
+                    "commands and edits"},
 ]
 DEFAULT_MODE = "code"
 # After session/cancel, how long to wait for the worker to stop before
 # answering the prompt anyway (it may be waiting for the model's first token).
 CANCEL_GRACE = 2.0
+# Agent.stop_reason -> ACP stopReason
+AGENT_STOP = {"max_turns": "max_turn_requests", "max_tokens": "max_tokens"}
 
 
 class Turn:
@@ -107,15 +114,29 @@ class Session:
         # Coder's own "edit a file not in the chat?" / "create it?" questions go.
         cfg = Config(workdir=self.root, auto_approve=True)
         self.coder = AcpCoder(cfg, self.mode, self.ui, self)
+        self._agent: Optional[AcpAgent] = None  # built on the first agent-mode prompt
+        # What allow_always allowed: "edit", "program:<first word>", "command:<command>"
+        self.always: Set[str] = set()
+
+    @property
+    def agent(self) -> AcpAgent:
+        if self._agent is None:
+            # Commands and edits are asked about (UI.confirm), so no auto_approve.
+            # The tool-call format is AGENT_TOOL_FORMAT, as in the terminal.
+            self._agent = AcpAgent(Config(workdir=self.root), self.ui, self)
+        return self._agent
 
     # ---- what AcpUI and AcpCoder call (in the worker) ----
 
     def _current(self) -> Optional[Turn]:
         return getattr(self._local, "turn", None)
 
-    def check(self) -> None:
+    def cancelled(self) -> bool:
         turn = self._current()
-        if turn is not None and turn.cancelled.is_set():
+        return turn is not None and turn.cancelled.is_set()
+
+    def check(self) -> None:
+        if self.cancelled():
             raise TurnCancelled()
 
     def update(self, update: dict) -> None:
@@ -136,9 +157,9 @@ class Session:
         self.check()
         return result
 
-    def request_permission(self, tool_call: dict) -> dict:
+    def request_permission(self, tool_call: dict, options: Optional[List[dict]] = None) -> dict:
         result = self._request("session/request_permission",
-                               {"toolCall": tool_call, "options": PERMISSION_OPTIONS})
+                               {"toolCall": tool_call, "options": options or PERMISSION_OPTIONS})
         outcome = (result or {}).get("outcome") or {}
         if outcome.get("outcome") == "cancelled":
             raise TurnCancelled()
@@ -202,19 +223,27 @@ class Session:
     def _work(self, turn: Turn, blocks: List[dict]) -> None:
         with self._turn_lock:  # a cancelled turn may still be winding down
             self._local.turn = turn
-            self.ui.reset()
+            mode = self.mode
+            agent = self.agent if mode == "agent" else None
+            self.ui.reset(agent.cfg.tool_format if agent else None)
             coder = self.coder
             history = len(coder.history)
+            messages = len(agent.messages) if agent else 0
             reason = "end_turn"
             try:
                 self.check()
-                text = self._prompt_text(blocks)
-                coder.mode = self.mode
-                coder.last_finish = ""
-                if text.strip():
-                    coder.send(text, mode=self.mode)
-                if coder.last_finish == "length":
-                    reason = "max_tokens"
+                text = self._prompt_text(blocks, attach=agent is None)
+                if agent is not None:
+                    if text.strip():
+                        agent.ask(text)
+                    reason = AGENT_STOP.get(agent.stop_reason, reason)
+                else:
+                    coder.mode = mode
+                    coder.last_finish = ""
+                    if text.strip():
+                        coder.send(text, mode=mode)
+                    if coder.last_finish == "length":
+                        reason = "max_tokens"
             except TurnCancelled:
                 pass
             except Exception as e:  # report it, keep the session usable
@@ -226,7 +255,9 @@ class Session:
                 self._local.turn = None
                 if turn.cancelled.is_set():
                     # A cancelled request leaves no unanswered question in the history
-                    if len(coder.history) == history + 1 and coder.history[-1]["role"] == "user":
+                    if agent is not None:
+                        agent.close_cancelled(messages)
+                    elif len(coder.history) == history + 1 and coder.history[-1]["role"] == "user":
                         coder.history.pop()
             self._answer(turn, "cancelled" if turn.cancelled.is_set() else reason)
 
@@ -234,9 +265,10 @@ class Session:
         if turn.answer_once():
             self.server.transport.respond(turn.request_id, {"stopReason": reason})
 
-    def _prompt_text(self, blocks: List[dict]) -> str:
+    def _prompt_text(self, blocks: List[dict], attach: bool = True) -> str:
         """The prompt as one message. Files it links or embeds that are in the
-        project are added to the chat (editable); others are quoted."""
+        project are added to the chat (editable), or with attach=False (agent
+        mode, where the model reads files itself) named in it; others are quoted."""
         parts, files = [], []
         for b in blocks:
             kind = b.get("type") if isinstance(b, dict) else None
@@ -255,6 +287,10 @@ class Session:
                     files.append(rel)
                 elif isinstance(res.get("text"), str):
                     parts.append(f"{res.get('uri', '')}\n```\n{res['text']}\n```")
+        if not attach:
+            if files:
+                parts.append("Files the user attached: " + ", ".join(dict.fromkeys(files)))
+            return "\n\n".join(p for p in parts if p)
         new = [f for f in files if f not in self.coder.editable]
         if new:
             self.coder.add([glob.escape(f) for f in new])

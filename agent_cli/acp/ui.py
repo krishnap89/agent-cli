@@ -6,8 +6,13 @@
 - say()      -> agent_message_chunk, as plain text; the finished reply, which
                 Coder shows again as markdown after streaming it, is not repeated
 - confirm()  -> a tool call plus session/request_permission (allow_once / reject_once),
-                blocking the worker until the client answers
+                blocking the worker until the client answers. In agent mode, asked
+                while a tool runs: a permission request for that tool call, with
+                allow_always too (remembered for the session)
 - tool_start / tool_done -> tool_call / tool_call_update, plan() -> plan
+- agent mode (reset(tool_format)): AgentReplyFilter streams the reply's prose up to
+  its first tool call; reply() sends what the filter held back. Tool calls come
+  from AcpAgent through tool_begin / tool_diff / tool_output / tool_finish.
 
 Every call first checks whether the turn was cancelled and, if so, raises
 TurnCancelled, which unwinds Coder.send in the worker thread.
@@ -25,11 +30,42 @@ from ..editblock import HEAD_RE, UPDATED_RE
 from ..llm import _CONTROL_TOKENS_RE
 from ..ui import UI, StatusHandle, plain
 
-ALLOW, REJECT = "allow", "reject"
+ALLOW, ALLOW_ALWAYS, REJECT = "allow", "allow_always", "reject"
 PERMISSION_OPTIONS = [
     {"optionId": ALLOW, "name": "Allow", "kind": "allow_once"},
     {"optionId": REJECT, "name": "Reject", "kind": "reject_once"},
 ]
+
+
+def agent_permission_options(always: str) -> List[dict]:
+    """Agent mode's choices. always: what allow_always covers, e.g. "edits"."""
+    return [{"optionId": ALLOW, "name": "Allow", "kind": "allow_once"},
+            {"optionId": ALLOW_ALWAYS, "name": f"Always allow {always}", "kind": "allow_always"},
+            {"optionId": REJECT, "name": "Reject", "kind": "reject_once"}]
+
+
+def clip(text: str, head: int = 3000, tail: int = 2000) -> str:
+    """Long tool output for the client: its first and last part."""
+    if len(text) <= head + tail + 200:
+        return text
+    first = text[:head]
+    first = first[:first.rfind("\n") + 1] or first
+    last = text[-tail:]
+    last = last[last.find("\n") + 1:] or last
+    hidden = text[len(first):len(text) - len(last)]
+    return f"{first}… {hidden.count(chr(10)) + 1} lines ({len(hidden)} chars) not shown …\n{last}"
+
+
+def fenced(text: str) -> dict:
+    """Tool output as a code block content item."""
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return {"type": "content", "content": {"type": "text",
+                                           "text": f"{fence}\n{text.rstrip(chr(10))}\n{fence}"}}
+
+
+def text_content(text: str) -> dict:
+    return {"type": "content", "content": {"type": "text", "text": text}}
 TOOL_KINDS = {"read", "edit", "delete", "move", "search", "execute", "think", "fetch",
               "switch_mode", "other"}
 
@@ -154,6 +190,127 @@ class ReplyFilter:
             out.append(("message", text))
 
 
+# Where a tool call starts in an agent reply, by format. A reply's prose is
+# streamed up to the first of these; Agent shows what comes after the calls.
+_CALL_TAG = "<tool_call>"
+_XML_LINE_RE = re.compile(r"\s*(\{|<function=|```json)")  # bare JSON / function calls
+_ACTION_LINE_RE = re.compile(r"\s*(ACTION(\s|$)|<<<)")
+
+
+class AgentReplyFilter:
+    """Splits an agent-mode reply into ("message" | "thought", text) pieces.
+
+    <think>...</think> becomes thought. Prose goes out as it arrives, up to the
+    first tool call (<tool_call>, a bare JSON call, an ACTION line); everything
+    after it is dropped, and Agent's cleaned reply fills in the rest (see
+    AcpUI.reply). A line that may start a call is held until it is whole."""
+
+    def __init__(self, tool_format: str):
+        self.action = tool_format == "action"
+        self._tags = ["<think>"] if self.action else ["<think>", _CALL_TAG]
+        self._raw = ""
+        self._in_think = False
+        self._stopped = False     # a tool call began: nothing more goes out as prose
+        self._line = ""
+        self._sent = 0            # how much of _line already went out
+        self._fence: Optional[str] = None  # a bare ``` line, held: a JSON call may follow
+
+    def feed(self, delta: str) -> List[Tuple[str, str]]:
+        out: List[Tuple[str, str]] = []
+        self._raw += delta
+        while self._raw and not self._stopped:
+            tags = ["</think>"] if self._in_think else self._tags
+            found = [(self._raw.find(t), t) for t in tags if t in self._raw]
+            if not found:
+                keep = max(_partial_tag(self._raw, t) for t in tags)
+                piece, self._raw = self._raw[:len(self._raw) - keep], self._raw[len(self._raw) - keep:]
+                self._emit(out, piece)
+                break
+            i, tag = min(found)
+            self._emit(out, self._raw[:i])
+            self._raw = self._raw[i + len(tag):]
+            if tag == _CALL_TAG:
+                self._stopped = True  # a held line or fence before it is dropped with it
+            else:
+                self._in_think = not self._in_think
+        return out
+
+    def flush(self) -> List[Tuple[str, str]]:
+        out: List[Tuple[str, str]] = []
+        rest, self._raw = self._raw, ""
+        self._emit(out, rest)
+        if not self._stopped and self._line:
+            if self._sent:
+                ReplyFilter._message(out, self._line[self._sent:])
+            else:
+                self._whole_line(out, self._line, ended=False)
+        if not self._stopped and self._fence is not None:
+            ReplyFilter._message(out, self._fence + "\n")
+        self.__init__("action" if self.action else "xml")
+        return out
+
+    def _starts_call(self, line: str) -> bool:
+        return bool((_ACTION_LINE_RE if self.action else _XML_LINE_RE).match(line))
+
+    def _emit(self, out, text: str) -> None:
+        if not text or self._stopped:
+            return
+        if self._in_think:
+            out.append(("thought", text))
+            return
+        self._line += text
+        while "\n" in self._line and not self._stopped:
+            line, self._line = self._line.split("\n", 1)
+            sent, self._sent = self._sent, 0
+            if sent:
+                ReplyFilter._message(out, line[sent:] + "\n")
+            else:
+                self._whole_line(out, line)
+        if self._stopped or not self._line or self._fence is not None:
+            return
+        if self._sent or self._is_prose(self._line):
+            ReplyFilter._message(out, self._line[self._sent:])
+            self._sent = len(self._line)
+
+    def _whole_line(self, out, line: str, ended: bool = True) -> None:
+        nl = "\n" if ended else ""
+        if self._fence is not None:
+            fence, self._fence = self._fence, None
+            if not self.action and line.lstrip().startswith("{"):
+                self._stopped = True
+                return
+            ReplyFilter._message(out, fence + "\n")
+        if self._starts_call(line):
+            self._stopped = True
+        elif not self.action and line.strip() == "```" and ended:
+            self._fence = line
+        else:
+            ReplyFilter._message(out, line + nl)
+
+    def _is_prose(self, partial: str) -> bool:
+        """A partial line that can no longer start a tool call."""
+        s = partial.lstrip()
+        if not s:
+            return False
+        if self.action:
+            return not ("ACTION".startswith(s[:6]) or s.startswith("<"))
+        return s[0] not in "{<`"
+
+
+class _ToolCall:
+    """The agent-mode tool call that is running: what confirm() asks about."""
+
+    def __init__(self, id: str, title: str, kind: str, always: Optional[Tuple[str, str]]):
+        self.id = id
+        self.title = title
+        self.kind = kind
+        self.always = always      # (key remembered by allow_always, its label) or None
+        self.diffs: List[dict] = []
+        self.locations: List[dict] = []
+        self.notes: List[str] = []
+        self.declined = False
+
+
 class AcpUI(UI):
     streams_thoughts = True
 
@@ -162,9 +319,13 @@ class AcpUI(UI):
         self._ids = itertools.count(1)
         self.reset()
 
-    def reset(self) -> None:
-        """Start a turn clean: a cancelled one may have stopped mid-reply."""
-        self._filter = ReplyFilter()
+    def reset(self, tool_format: Optional[str] = None) -> None:
+        """Start a turn clean: a cancelled one may have stopped mid-reply.
+        tool_format: an agent-mode turn, whose replies use that format."""
+        self.agent_mode = tool_format is not None
+        self._filter = AgentReplyFilter(tool_format) if self.agent_mode else ReplyFilter()
+        self._reply = ""         # agent mode: the current reply's prose sent so far
+        self._tool: Optional[_ToolCall] = None
         self._streamed = False   # the model's reply streamed since the last status()
         self._tail = "\n\n"      # end of the message text sent so far
         self._diffs = {}         # edit tool call id -> its diff content
@@ -183,9 +344,27 @@ class AcpUI(UI):
         self._update({"sessionUpdate": "agent_message_chunk" if kind == "message" else "agent_thought_chunk",
                       "content": {"type": "text", "text": text}})
 
+    def _out(self, kind: str, text: str) -> None:
+        if kind == "message" and self.agent_mode:
+            self._reply_chunk(text)
+        else:
+            self._chunk(kind, text)
+
+    def _reply_chunk(self, text: str) -> None:
+        """Agent mode: a piece of the current reply, apart from earlier replies."""
+        if not self._reply:
+            text = text.lstrip("\n")
+            if not text:
+                return
+            lead = "" if self._tail.endswith("\n\n") else ("\n" if self._tail.endswith("\n") else "\n\n")
+            self._chunk("message", lead + text)
+        else:
+            self._chunk("message", text)
+        self._reply += text
+
     def _flush_stream(self) -> None:
         for kind, text in self._filter.flush():
-            self._chunk(kind, text)
+            self._out(kind, text)
 
     def new_id(self, prefix: str = "call") -> str:
         return f"{prefix}_{next(self._ids)}"
@@ -194,6 +373,11 @@ class AcpUI(UI):
 
     def say(self, text=None, style: str = "", **terminal) -> None:
         self.session.check()
+        if self._tool is not None:  # a tool's own remark (a warning before approval)
+            note = plain(text, terminal.get("markup", True)).strip()
+            if note:
+                self._tool.notes.append(note)
+            return
         if isinstance(text, Syntax):
             return  # an edit block: the client gets the edit as a diff
         if isinstance(text, Markdown) and self._streamed:
@@ -209,10 +393,14 @@ class AcpUI(UI):
     def status(self, text, timer: bool = False):
         self.session.check()
         self._streamed = False
+        if self.agent_mode and self._tool is None:
+            self._reply = ""  # a new model reply
         yield StatusHandle(lambda _text: self.session.check())
         self._flush_stream()  # not on an exception: a cancelled turn sends nothing more
 
     def confirm(self, question, default: bool) -> bool:
+        if self._tool is not None:
+            return self._approve(self._tool)
         self._flush_stream()
         id = self.new_id("ask")
         title = plain(question)
@@ -227,7 +415,7 @@ class AcpUI(UI):
         self.session.check()
         self._streamed = True
         for kind, text in self._filter.feed(delta):
-            self._chunk(kind, text)
+            self._out(kind, text)
 
     def thought(self, delta: str) -> None:
         self._chunk("thought", delta)
@@ -254,6 +442,102 @@ class AcpUI(UI):
         self._update({"sessionUpdate": "plan", "entries": [
             {"content": e.get("content", ""), "priority": e.get("priority", "medium"),
              "status": e.get("status", "pending")} for e in entries]})
+
+    # ---- agent mode (AcpAgent, AcpTools) ----
+
+    def reply(self, visible: str) -> None:
+        """The reply's text without its tool calls: send what streaming held back."""
+        sent, self._reply = self._reply.strip(), self._reply
+        if not sent:
+            rest = visible
+        elif visible.startswith(sent):
+            rest = visible[len(sent):]
+        else:
+            rest = ""  # streamed differently: sending it again would repeat it
+        if rest.strip():
+            self._reply_chunk(rest)
+        self._reply = ""
+
+    def tool_begin(self, id: str, title: str, kind: str, raw_input, locations: List[dict],
+                   always: Optional[Tuple[str, str]] = None) -> None:
+        """A tool call starts. always: (key, label) when it may ask for permission."""
+        self._flush_stream()
+        self._tool = _ToolCall(id, title, kind, always)
+        self._tool.locations = locations
+        update = {"sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                  "kind": kind if kind in TOOL_KINDS else "other",
+                  "status": "pending" if always else "in_progress", "rawInput": raw_input}
+        if locations:
+            update["locations"] = locations
+        self._update(update)
+
+    def tool_diff(self, path: str, old: Optional[str], new: str, line: int) -> None:
+        """An edit the running tool call is about to make: shown before it is approved."""
+        call = self._tool
+        if call is None:
+            return
+        call.diffs.append({"type": "diff", "path": path, "oldText": old, "newText": new})
+        if not any(loc["path"] == path for loc in call.locations if "line" in loc):
+            call.locations = [loc for loc in call.locations if loc["path"] != path] + [
+                {"path": path, "line": line}]
+        self._update({"sessionUpdate": "tool_call_update", "toolCallId": call.id,
+                      "content": list(call.diffs), "locations": call.locations})
+
+    def tool_output(self, text: str) -> None:
+        """Output of a running command, so far."""
+        if self._tool is not None:
+            self._update({"sessionUpdate": "tool_call_update", "toolCallId": self._tool.id,
+                          "status": "in_progress", "content": [fenced(clip(text))]})
+
+    def tool_cancelled(self, text: str) -> None:
+        """The running tool call was stopped by session/cancel. Sent although the
+        turn is cancelled, so the client sees how it ended."""
+        call, self._tool = self._tool, None
+        if call is not None:
+            content = [fenced(clip(text))] if text.strip() else []
+            self.session.update({"sessionUpdate": "tool_call_update", "toolCallId": call.id,
+                                 "status": "failed", "content": content + [text_content("Cancelled")]})
+
+    def tool_finish(self, status: str, output: str) -> None:
+        call, self._tool = self._tool, None
+        if call is None:
+            return
+        failed = status == "failed" or call.declined
+        content = list(call.diffs) + [text_content(n) for n in call.notes]
+        if call.declined:
+            content.append(text_content("Rejected"))
+        elif call.kind == "edit" or failed:
+            content.append(text_content(output))
+        elif output:
+            content.append(fenced(clip(output)))
+        update = {"sessionUpdate": "tool_call_update", "toolCallId": call.id,
+                  "status": "failed" if failed else "completed", "content": content}
+        if call.locations:
+            update["locations"] = call.locations
+        self._update(update)
+
+    def _approve(self, call: _ToolCall) -> bool:
+        """confirm() while a tool call runs: may it go ahead?"""
+        key, label = call.always or ("", "")
+        if key and key in self.session.always:
+            return True
+        self.session.check()
+        ask = {"toolCallId": call.id, "title": call.title, "kind": call.kind, "status": "pending"}
+        if call.diffs:
+            ask["content"] = list(call.diffs)
+        if call.locations:
+            ask["locations"] = call.locations
+        outcome = self.session.request_permission(
+            ask, agent_permission_options(label) if key else PERMISSION_OPTIONS)
+        choice = outcome.get("optionId") if outcome.get("outcome") == "selected" else None
+        if choice == ALLOW_ALWAYS and key:
+            self.session.always.add(key)
+        if choice in (ALLOW, ALLOW_ALWAYS):
+            self._update({"sessionUpdate": "tool_call_update", "toolCallId": call.id,
+                          "status": "in_progress"})
+            return True
+        call.declined = True
+        return False
 
     # ---- edits (AcpCoder) ----
 

@@ -640,6 +640,8 @@ class Agent:
         self._map_text = ""  # stays empty until /map: startup never indexes
         self._call_seq = 0  # numbers the ids given to native calls that came without one
         self._ui_seq = 0  # numbers the ids the UI gets for calls that have none
+        # Why the last ask() stopped early: "max_turns", "max_tokens", or "" (it finished)
+        self.stop_reason = ""
         self.set_mode(chat_only)
 
     def set_mode(self, chat_only: bool) -> None:
@@ -706,6 +708,7 @@ class Agent:
         started = time.monotonic()
         tool_count = 0
         self._usage = TurnUsage()
+        self.stop_reason = ""
         native = self.cfg.tool_format == "native" and not self.chat_only
         tool_specs = native_tool_specs(self.cfg) if native else None
         for _ in range(self.cfg.max_turns):
@@ -723,7 +726,8 @@ class Agent:
                     reply = chat(self.cfg, self.messages, stop=stop,
                                  on_progress=progress, on_retry=retry,
                                  tool_format="" if self.chat_only else self.cfg.tool_format,
-                                 tools=tool_specs, on_delta=self.ui.stream)
+                                 tools=tool_specs, on_delta=self.ui.stream,
+                                 on_thought=self.ui.thought if self.ui.streams_thoughts else None)
             except LLMError as e:
                 self.ui.say(f"[red]{safe_markup(str(e))}[/red]")
                 if native and str(e).startswith(("HTTP 400", "HTTP 422")) and "tool" in str(e).lower():
@@ -733,7 +737,7 @@ class Agent:
                 return
             self._usage.add(reply)
             text = strip_thinking(reply.content, self.cfg.tool_format)
-            if self.cfg.show_thinking:
+            if self.cfg.show_thinking and not self.ui.streams_thoughts:  # else streamed already
                 gist = thinking_gist(reply.reasoning, reply.content)
                 if gist:
                     self.ui.thought(gist)
@@ -784,6 +788,7 @@ class Agent:
                         "before answering, probably while thinking. "
                         "Raise AGENT_MAX_TOKENS.[/yellow]"
                     )
+                    self.stop_reason = "max_tokens"
                     return
                 thought_only = bool(reply.reasoning.strip())
                 if not nudged:
@@ -828,7 +833,7 @@ class Agent:
 
             self.messages.append(native_msg or {"role": "assistant", "content": text})
             if visible:
-                show(visible, ui=self.ui)
+                self._show(visible)
             if cut_off:
                 why = ("the connection closed early" if reply.finish_reason == "incomplete"
                        else "raise AGENT_MAX_TOKENS")
@@ -879,8 +884,13 @@ class Agent:
             tool_count += len(calls)
             self.messages.append({"role": "user", "content": "\n".join(results)})
 
+        self.stop_reason = "max_turns"
         self.ui.say("[red]Stopped: hit max_turns.[/red]")
         self._print_footer(started, tool_count, self._token_line(), self.ui)
+
+    def _show(self, visible: str) -> None:
+        """Show the model's reply, tool calls taken out."""
+        show(visible, ui=self.ui)
 
     def _token_line(self) -> str:
         return (self._usage.line() or "") if self.cfg.usage else ""
@@ -967,11 +977,7 @@ class Agent:
         try:
             output = self.tools.run(name, args)
         except Exception as e:  # goes back to the model; Ctrl-C still gets through
-            message = str(e) or type(e).__name__
-            if self.cfg.tool_format == "action":
-                # Python 3.10+ puts the class in argument errors: "Tools.t_search() ..."
-                message = message.replace("Tools.t_", "")
-            output = relative_paths(f"Error: {message}", self.tools.root)
+            output = self._error_output(e)
             self.ui.tool_done(call_id, "failed", output)
         else:
             self.ui.tool_done(call_id, "completed", output, self.tools.last_diffs or None)
@@ -980,6 +986,14 @@ class Agent:
                                "status": "completed" if t["status"] == "done" else t["status"]}
                               for t in self.tools.todos])
         return output
+
+    def _error_output(self, e: Exception) -> str:
+        """What the model gets back when a tool raised."""
+        message = str(e) or type(e).__name__
+        if self.cfg.tool_format == "action":
+            # Python 3.10+ puts the class in argument errors: "Tools.t_search() ..."
+            message = message.replace("Tools.t_", "")
+        return relative_paths(f"Error: {message}", self.tools.root)
 
     def _wrap_result(self, body: str) -> str:
         tag = response_tag(self.cfg)

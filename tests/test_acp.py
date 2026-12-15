@@ -1,11 +1,13 @@
 """agent-acp against a fake ACP client, with the fake model server behind it."""
 import json
+import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
-from agent_cli.acp.ui import ReplyFilter
+from agent_cli.acp.ui import AgentReplyFilter, ReplyFilter, clip
 from tests.acp_client import AcpError, FakeAcpClient
 from tests.fake_server import FakeServer
 
@@ -75,7 +77,7 @@ class InitializeTest(AcpTestCase):
         new = c.request("session/new", {"cwd": str(self.root), "mcpServers": []})
         self.assertTrue(new["sessionId"])
         self.assertEqual(new["modes"]["currentModeId"], "code")
-        self.assertEqual([m["id"] for m in new["modes"]["availableModes"]], ["ask", "code"])
+        self.assertEqual([m["id"] for m in new["modes"]["availableModes"]], ["ask", "code", "agent"])
 
     def test_a_newer_version_is_answered_with_1(self):
         c = self.client([])
@@ -227,6 +229,279 @@ class StdoutTest(AcpTestCase):
         self.assertIn('"method": "session/prompt"', log)
         self.assertIn("-> ", log)
         self.assertIn("<- ", log)
+
+
+def call(name: str, **args) -> str:
+    """A tool call in the xml format."""
+    return "<tool_call>\n" + json.dumps({"name": name, "arguments": args}) + "\n</tool_call>"
+
+
+class AgentModeTest(AcpTestCase):
+    def agent(self, script, permission=lambda p: "allow", files=None, **env):
+        c = self.client(script, permission=permission, files=files,
+                        **dict({"AGENT_TOOL_FORMAT": "xml"}, **env))
+        sid = c.new_session(self.root)
+        self.assertEqual(c.request("session/set_mode", {"sessionId": sid, "modeId": "agent"}), {})
+        return c, sid
+
+    def path(self, name="hello.py") -> str:
+        return str(self.root.resolve() / name)
+
+    @staticmethod
+    def permissions(c):
+        return [r["params"] for r in c.agent_requests if r["method"] == "session/request_permission"]
+
+    @staticmethod
+    def final(c, call_id):
+        return [u for u in c.of("tool_call_update") if u["toolCallId"] == call_id][-1]
+
+    @staticmethod
+    def shown(update) -> str:
+        return "".join(item["content"]["text"] for item in update.get("content") or []
+                       if item["type"] == "content")
+
+    def test_read_through_the_editor(self):
+        files = {self.path(): OLD + "# unsaved\n"}
+        c, sid = self.agent([{"content": "<think>look first</think>Let me look.\n"
+                                         + call("read_file", path="hello.py", start_line=1, end_line=3),
+                              "reasoning": "plan"},
+                             "It prints Hello."], files=files)
+        self.assertEqual(c.prompt(sid, "what does hello do?"), "end_turn")
+        tool = c.of("tool_call")[0]
+        self.assertEqual((tool["kind"], tool["title"], tool["status"]),
+                         ("read", "Read hello.py:1-3", "in_progress"))
+        self.assertEqual(tool["locations"], [{"path": self.path(), "line": 1}])
+        done = self.final(c, tool["toolCallId"])
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("# unsaved", self.shown(done))  # the editor's text, not the disk's
+        self.assertIn("# unsaved", json.dumps(self.server.requests[1]["messages"]))
+        self.assertFalse(self.permissions(c))  # reads never ask
+        # prose streams, the call markup does not; thinking goes apart
+        text = c.text()
+        self.assertNotIn("tool_call", text)
+        self.assertNotIn("read_file", text)
+        self.assertEqual(text, "Let me look.\n\nIt prints Hello.")
+        self.assertEqual(c.text("agent_thought_chunk"), "planlook first")
+        # the agent loop, with the xml format's system prompt
+        self.assertIn("<tool_call>", self.server.requests[0]["messages"][0]["content"])
+
+    def test_search(self):
+        c, sid = self.agent([call("search", pattern="def hello"), "Found it."])
+        self.assertEqual(c.prompt(sid, "where is hello?"), "end_turn")
+        tool = c.of("tool_call")[0]
+        self.assertEqual((tool["kind"], tool["title"]), ("search", "Search 'def hello'"))
+        done = self.final(c, tool["toolCallId"])
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("hello.py", self.shown(done))
+        self.assertFalse(self.permissions(c))
+
+    def test_command_allowed(self):
+        c, sid = self.agent([call("run_command", command="echo hi"), "It printed hi."])
+        self.assertEqual(c.prompt(sid, "say hi"), "end_turn")
+        tool = c.of("tool_call")[0]
+        self.assertEqual((tool["kind"], tool["title"], tool["status"]),
+                         ("execute", "Run echo hi", "pending"))
+        [asked] = self.permissions(c)
+        self.assertEqual(asked["toolCall"]["toolCallId"], tool["toolCallId"])
+        self.assertEqual([o["kind"] for o in asked["options"]],
+                         ["allow_once", "allow_always", "reject_once"])
+        self.assertIn("echo", [o["name"] for o in asked["options"]][1])
+        done = self.final(c, tool["toolCallId"])
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("hi", self.shown(done))
+        self.assertIn("exit code: 0", json.dumps(self.server.requests[1]["messages"]))
+
+    def test_command_rejected(self):
+        marker = self.root / "ran"
+        c, sid = self.agent([call("run_command", command=f"touch {marker}"), "Okay, I won't."],
+                            permission=lambda p: "reject")
+        self.assertEqual(c.prompt(sid, "touch it"), "end_turn")
+        self.assertFalse(marker.exists())
+        tool = c.of("tool_call")[0]
+        done = self.final(c, tool["toolCallId"])
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("Rejected", self.shown(done))
+        # the model is told, and the loop goes on to its answer
+        self.assertIn("User denied the command.", json.dumps(self.server.requests[1]["messages"]))
+        self.assertEqual(c.text(), "Okay, I won't.")
+
+    def test_command_allow_always_is_per_program(self):
+        answers = ["allow_always", "allow"]
+        c, sid = self.agent([call("run_command", command="echo one"),
+                             call("run_command", command="echo two"),
+                             call("run_command", command="ls"),
+                             call("run_command", command="echo three && echo four"),
+                             "done"],
+                            permission=lambda p: answers.pop(0) if answers else "allow")
+        self.assertEqual(c.prompt(sid, "go"), "end_turn")
+        asked = [p["toolCall"]["title"] for p in self.permissions(c)]
+        # echo two runs without asking; ls is another program; a compound command
+        # is never covered by allowing its first word
+        self.assertEqual(asked, ["Run echo one", "Run ls", "Run echo three && echo four"])
+        self.assertEqual([u["status"] for u in c.of("tool_call_update") if u.get("content")][-4:],
+                         ["completed"] * 4)
+        # remembered for the session: the next prompt does not ask either
+        self.server.reset([call("run_command", command="echo five"), "ok"])
+        self.assertEqual(c.prompt(sid, "again"), "end_turn")
+        self.assertEqual(len(self.permissions(c)), 3)
+
+    def test_edit_with_diff_and_allow_always(self):
+        new = OLD.replace('"Hello!"', '"Hi!"')
+        asked = []
+        c, sid = self.agent([call("edit_file", path="hello.py", old_str='print("Hello!")',
+                                  new_str='print("Hi!")'),
+                             call("write_file", path="notes.txt", content="remember\n"),
+                             "Edited."],
+                            permission=lambda p: asked.append(p) or "allow_always")
+        self.assertEqual(c.prompt(sid, "say hi instead"), "end_turn")
+        self.assertEqual((self.root / "hello.py").read_text(), new)
+        self.assertEqual((self.root / "notes.txt").read_text(), "remember\n")
+        edit, create = c.of("tool_call")
+        self.assertEqual((edit["kind"], edit["title"], edit["status"]), ("edit", "Edit hello.py", "pending"))
+        self.assertEqual(create["title"], "Create notes.txt")
+        diff = {"type": "diff", "path": self.path(), "oldText": OLD, "newText": new}
+        # the diff and the changed line are shown before the user is asked
+        shown = [u for u in c.of("tool_call_update") if u["toolCallId"] == edit["toolCallId"]][0]
+        self.assertEqual(shown["content"], [diff])
+        self.assertEqual(shown["locations"], [{"path": self.path(), "line": 2}])
+        self.assertEqual(asked[0]["toolCall"]["content"], [diff])
+        self.assertEqual(len(asked), 1)  # "all edits" covers the new file
+        done = self.final(c, edit["toolCallId"])
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["content"][0], diff)
+        self.assertIsNone(self.final(c, create["toolCallId"])["content"][0]["oldText"])
+
+    def test_edit_rejected_and_through_the_editor(self):
+        files = {self.path(): OLD}
+        c, sid = self.agent([call("edit_file", path="hello.py", old_str="Hello", new_str="Bye"),
+                             call("edit_file", path="hello.py", old_str="Hello", new_str="Hey"),
+                             "ok"], files=files,
+                            permission=lambda p: "reject" if "Bye" in json.dumps(p) else "allow")
+        self.assertEqual(c.prompt(sid, "change it"), "end_turn")
+        self.assertEqual(files[self.path()], OLD.replace("Hello", "Hey"))  # the editor's buffer
+        self.assertEqual((self.root / "hello.py").read_text(), OLD)       # not the disk
+        first, second = c.of("tool_call")
+        self.assertEqual(self.final(c, first["toolCallId"])["status"], "failed")
+        self.assertEqual(self.final(c, second["toolCallId"])["status"], "completed")
+        self.assertIn("User denied the edit.", json.dumps(self.server.requests[1]["messages"]))
+
+    def test_cancel_while_a_command_runs(self):
+        pid_file = self.root / "pid"
+        c, sid = self.agent([call("run_command", command=f"echo $$ > {pid_file}; echo started; sleep 30"),
+                             "never", "After the cancel."])
+        id = c.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "wait"}]})
+        # the output streams into the tool call while the command runs
+        c.wait_for(lambda: any("started" in self.shown(u) for u in c.of("tool_call_update")))
+        began = time.monotonic()
+        c.notify("session/cancel", {"sessionId": sid})
+        self.assertEqual(c.wait(id)["stopReason"], "cancelled")
+        self.assertLess(time.monotonic() - began, 5)
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the command is still running")
+        tool = c.of("tool_call")[0]
+        self.assertEqual(self.final(c, tool["toolCallId"])["status"], "failed")
+        self.assertEqual(len(self.server.requests), 1)  # the loop stopped
+        # the session goes on, and the model learns the call was cancelled
+        self.server.reset(["After the cancel."])
+        self.assertEqual(c.prompt(sid, "and now?"), "end_turn")
+        sent = json.dumps(self.server.requests[0]["messages"])
+        self.assertIn("Cancelled by the user", sent)
+
+    def test_action_and_native_formats(self):
+        for fmt, first in (("action", "Listing.\nACTION list_dir path=.\n"),
+                           ("native", {"content": "Listing.", "tool_calls": [
+                               {"id": "c1", "name": "list_dir", "arguments": {}}]})):
+            with self.subTest(fmt):
+                c, sid = self.agent([first, "Two files."], AGENT_TOOL_FORMAT=fmt)
+                self.assertEqual(c.prompt(sid, "list"), "end_turn")
+                tool = c.of("tool_call")[0]
+                self.assertEqual(self.final(c, tool["toolCallId"])["status"], "completed")
+                self.assertEqual(c.text(), "Listing.\n\nTwo files.")
+                if fmt == "native":
+                    self.assertTrue(self.server.requests[0].get("tools"))
+                    self.assertEqual(self.server.requests[1]["messages"][-1]["role"], "tool")
+
+    def test_max_turns(self):
+        c, sid = self.agent([call("list_dir")] * 3, AGENT_MAX_TURNS="2")
+        self.assertEqual(c.prompt(sid, "loop"), "max_turn_requests")
+        self.assertEqual(len(self.server.requests), 2)
+
+    def test_todo_is_the_plan(self):
+        c, sid = self.agent([call("todo", action="set", items=[
+            {"text": "read", "status": "in_progress"}, {"text": "fix"}]), "Planned."])
+        self.assertEqual(c.prompt(sid, "plan it"), "end_turn")
+        self.assertEqual(c.of("plan")[-1]["entries"], [
+            {"content": "read", "priority": "medium", "status": "in_progress"},
+            {"content": "fix", "priority": "medium", "status": "pending"}])
+        self.assertFalse(c.of("tool_call"))
+
+    def test_mode_switch_mid_session(self):
+        c = self.client(["Code answer.", call("list_dir"), "Agent answer.", "Ask answer."],
+                        AGENT_TOOL_FORMAT="xml")
+        sid = c.new_session(self.root)
+        self.assertEqual(c.prompt(sid, "hi"), "end_turn")
+        self.assertIn("SEARCH/REPLACE", self.server.requests[0]["messages"][0]["content"])
+        c.request("session/set_mode", {"sessionId": sid, "modeId": "agent"})
+        c.wait_for(lambda: c.of("current_mode_update"))
+        self.assertEqual(c.of("current_mode_update")[-1]["currentModeId"], "agent")
+        self.assertEqual(c.prompt(sid, "list files"), "end_turn")
+        self.assertIn("run_command", self.server.requests[1]["messages"][0]["content"])
+        self.assertEqual(c.of("tool_call")[-1]["title"], "List .")
+        self.assertIn("hello.py", self.shown(c.of("tool_call_update")[-1]))
+        c.request("session/set_mode", {"sessionId": sid, "modeId": "ask"})
+        self.assertEqual(c.prompt(sid, "and now?"), "end_turn")
+        self.assertIn("Answer the user's questions", self.server.requests[-1]["messages"][0]["content"])
+        self.assertEqual(c.text(), "Code answer.Agent answer.Ask answer.")  # one per turn
+
+
+class AgentReplyFilterTest(unittest.TestCase):
+    def run_filter(self, fmt: str, text: str, size: int):
+        f, out = AgentReplyFilter(fmt), []
+        for i in range(0, len(text), size):
+            out += f.feed(text[i:i + size])
+        out += f.flush()
+        joined = {"message": "", "thought": ""}
+        for kind, piece in out:
+            joined[kind] += piece
+        return joined
+
+    def check(self, fmt: str, reply: str, message: str, thought: str = ""):
+        for size in (1, 2, 3, 7, 50, 10000):
+            got = self.run_filter(fmt, reply, size)
+            self.assertEqual(got["message"], message, (fmt, size))
+            self.assertEqual(got["thought"], thought, (fmt, size))
+
+    def test_xml_stops_at_the_call(self):
+        self.check("xml", "<think>hm</think>I'll read it.\n" + call("read_file", path="a") + "\nafter",
+                   "I'll read it.\n", "hm")
+        self.check("xml", "Reading.<tool_call>{}</tool_call>", "Reading.")
+        self.check("xml", "Bare call:\n{\"name\": \"list_dir\", \"arguments\": {}}", "Bare call:\n")
+        self.check("xml", "Fenced:\n```\n{\"name\": \"x\"}\n```", "Fenced:\n")
+        self.check("xml", "Code:\n```\nprint(1)\n```\nbye", "Code:\n```\nprint(1)\n```\nbye")
+        self.check("native", "Just prose, a < b.", "Just prose, a < b.")
+
+    def test_action_stops_at_the_action_line(self):
+        self.check("action", "Let me look.\nACTION read_file path=a.py\n", "Let me look.\n")
+        self.check("action", "ACTIONS speak louder.\nAlso this.", "ACTIONS speak louder.\nAlso this.")
+        self.check("action", "Write:\nACTION write_file path=x\n<<<CONTENT\nhi\nCONTENT>>>\n",
+                   "Write:\n")
+
+    def test_clip_keeps_both_ends(self):
+        text = "".join(f"line {i}\n" for i in range(5000))
+        out = clip(text)
+        self.assertTrue(out.startswith("line 0\n"))
+        self.assertTrue(out.endswith("line 4999\n"))
+        self.assertIn("not shown", out)
+        self.assertLess(len(out), 6000)
+        self.assertEqual(clip("short"), "short")
 
 
 class ReplyFilterTest(unittest.TestCase):
