@@ -60,6 +60,7 @@ Two more commands share the same server settings:
 | [Test generation](docs/test-gen.md) | `/test-gen` |
 | [KDoc / Javadoc generation](docs/doc-gen.md) | `/doc` |
 | [Web UI and playground](docs/web-ui.md) | `agent-ui` and `agent-playground` |
+| [Editors (ACP)](docs/acp.md) | `agent-acp`: coder in Zed, JetBrains IDEs and Android Studio |
 | [Repo map and code graph](docs/repo-map-and-graph.md) | `/map`, `agent graph` for Kotlin, Swift and TS/JS |
 
 ## Extending

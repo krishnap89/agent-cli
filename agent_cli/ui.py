@@ -38,6 +38,10 @@ class StatusHandle:
 class UI:
     """Base class: every method must be implemented by a front end."""
 
+    # True: Coder sends thought() the model's thinking piece by piece as it streams.
+    # False (the terminal): thinking is not shown, or only as a one-line gist.
+    streams_thoughts = False
+
     def say(self, text=None, style: str = "", **terminal) -> None:
         """Show a message. No text: an empty line."""
         raise NotImplementedError

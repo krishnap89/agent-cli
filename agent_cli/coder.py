@@ -264,6 +264,7 @@ class Coder:
             cfg.compile_enabled = "on"
         self.skills = load_skills(self.root)
         self._pinned_skill: Optional[Skill] = None
+        self.last_finish = ""  # finish_reason of the latest model reply ("length": cut off)
 
     # ---- files -------------------------------------------------------------------
 
@@ -353,7 +354,7 @@ class Coder:
         if refused:
             return f"{rel}\n({refused})\n"
         try:
-            text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+            text = self._read_text(self.root / rel)
         except OSError as e:
             return f"{rel}\n(could not read: {e.strerror})\n"
         fence = "```"
@@ -475,7 +476,8 @@ class Coder:
                     self.ui.say(f"[dim]Retrying in {wait:.0f}s (attempt {attempt + 1})...[/dim]")
 
                 reply = chat(self.cfg, messages, on_progress=progress, on_retry=retry,
-                             on_delta=self.ui.stream)
+                             on_delta=self.ui.stream,
+                             on_thought=self.ui.thought if self.ui.streams_thoughts else None)
         except LLMError as e:
             self.ui.say(f"[red]{e}[/red]")
             return None
@@ -484,6 +486,7 @@ class Coder:
         else:
             self._print_usage(TurnUsage.of(reply))
         text = THINK_RE.sub("", reply.content).strip()
+        self.last_finish = reply.finish_reason
         if reply.finish_reason == "length":
             self.ui.say("[yellow](reply was cut off: raise AGENT_MAX_TOKENS)[/yellow]")
         return text
@@ -603,7 +606,7 @@ class Coder:
                 continue
             path = self.root / rel
             try:
-                old = textfile.read(path) if path.exists() else None
+                old = self._read_for_edit(path) if path.exists() else None
             except textfile.NotEditable as e:
                 errors.append(self._refuse(rel, str(e)))
                 continue
@@ -633,13 +636,38 @@ class Coder:
             except textfile.NotEditable as e:
                 errors.append(self._refuse(rel, str(e)))
                 continue
-            changed.setdefault(rel, old)
-            self._save_undo(step, rel, old)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            def record(rel=rel, old=old):
+                changed.setdefault(rel, old)
+                self._save_undo(step, rel, old)
+            refused = self._write_edit(rel, old, new, data, record)
+            if refused:
+                errors.append(refused)
+                continue
             if rel not in self.editable:
                 self.editable[rel] = None
         return errors
+
+    # Where edits read and write files. A front end with its own view of the files
+    # (an editor with unsaved changes) overrides these.
+
+    def _read_text(self, path: Path) -> str:
+        """A file's text for the prompt."""
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def _read_for_edit(self, path: Path) -> str:
+        """An existing file's text, with \\n endings, to apply an edit to. Raises NotEditable."""
+        return textfile.read(path)
+
+    def _write_edit(self, rel: str, old: Optional[str], new: str, data: bytes,
+                    record) -> Optional[Refusal]:
+        """Write one edit: `data` is `new` encoded with the file's own endings, `old`
+        is None for a new file. Call record() just before writing (undo and diffs).
+        Returns a Refusal if the edit was not written."""
+        record()
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return None
 
     def _refuse(self, rel: str, why: str) -> Refusal:
         message = cannot_edit(rel, why)

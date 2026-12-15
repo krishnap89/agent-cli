@@ -175,26 +175,28 @@ def chat(
     tool_format: str = "",
     tools: Optional[list] = None,
     on_delta: DeltaFn = None,
+    on_thought: DeltaFn = None,
 ) -> Reply:
     """POST to {base_url}/chat/completions and return the reply, retrying on gateway errors.
 
     tool_format: pass it only if the reply will be parsed for tool calls.
     tools: OpenAI-style tool definitions, sent for native function calling.
     on_delta: gets the answer text piece by piece as it streams (the whole of it
-    at once when the server doesn't stream). A retry starts the answer again."""
+    at once when the server doesn't stream). A retry starts the answer again.
+    on_thought: the same for the model's thinking, when the server sends it apart."""
     messages, counts = _masked(cfg, messages)
     attempts = cfg.retries + 1
     for attempt in range(1, attempts + 1):
         try:
             try:
                 reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools,
-                                   on_delta)
+                                   on_delta, on_thought)
             except LLMError as e:
                 if not _rejects_usage(cfg, e):
                     raise
                 cfg.usage = False  # this server won't take it: stop asking
                 reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools,
-                                   on_delta)
+                                   on_delta, on_thought)
             redact.report_counts(counts)
             return reply
         except _Retryable as e:
@@ -227,7 +229,8 @@ def _masked(cfg: Config, messages: list):
 
 def _chat_once(cfg: Config, messages: list, stop, on_progress: ProgressFn,
                temperature: Optional[float] = None, tool_format: str = "",
-               tools: Optional[list] = None, on_delta: DeltaFn = None) -> Reply:
+               tools: Optional[list] = None, on_delta: DeltaFn = None,
+               on_thought: DeltaFn = None) -> Reply:
     url = cfg.base_url.rstrip("/") + "/chat/completions"
     payload = build_payload(cfg, messages, stop=stop, temperature=temperature, tools=tools)
 
@@ -241,9 +244,11 @@ def _chat_once(cfg: Config, messages: list, stop, on_progress: ProgressFn,
         with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
             if cfg.stream and "text/event-stream" in ctype:
-                return _read_stream(cfg, resp, on_progress, tool_format, on_delta)
+                return _read_stream(cfg, resp, on_progress, tool_format, on_delta, on_thought)
             # Server ignored stream=true (or streaming is off): plain JSON.
             reply = _parse_full(cfg, json.loads(resp.read().decode()), tool_format)
+            if on_thought and reply.reasoning:
+                on_thought(reply.reasoning)
             if on_delta and reply.content:
                 on_delta(reply.content)
             return reply
@@ -336,7 +341,7 @@ def iter_stream_events(cfg: Config, resp):
 
 
 def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = "",
-                 on_delta: DeltaFn = None) -> Reply:
+                 on_delta: DeltaFn = None, on_thought: DeltaFn = None) -> Reply:
     """Accumulate the shared stream events into a finished Reply."""
     content, reasoning, finish = [], [], ""
     n_content = n_reasoning = 0
@@ -367,6 +372,8 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
         elif kind == "thinking":
             reasoning.append(value)
             n_reasoning += len(value)
+            if on_thought:
+                on_thought(value)
             if on_progress:
                 on_progress("thinking", n_reasoning)
         elif kind == "tool":

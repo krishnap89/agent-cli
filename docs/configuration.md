@@ -42,6 +42,7 @@ For example:
 | `AGENT_USAGE` | `1` | after each turn, show tokens in and out and output speed (below) |
 | `AGENT_DEBUG` | `0` | print raw server responses |
 | `AGENT_HTTP_LOG` | unset | append every HTTP request and reply to this file, bearer token redacted, secrets masked |
+| `AGENT_ACP_LOG` | unset | `1`: `agent-acp` appends every protocol message, masked, to `~/.config/agent-cli/acp.log` ([Editors](acp.md)) |
 | `AGENT_INTENT_ROUTING` | `1` | send plain-language requests like "add tests for Foo" to /test-gen or /doc, after a y/n question; `0` sends every message to the normal loop |
 
 With `AGENT_USAGE=1` a turn ends with a line like:

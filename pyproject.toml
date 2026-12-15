@@ -13,13 +13,14 @@ agent = "agent_cli.main:app"
 coder = "agent_cli.coder:app"
 agent-ui = "agent_cli.web:app"
 agent-playground = "agent_cli.playground:app"
+agent-acp = "agent_cli.acp.server:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["agent_cli", "agent_cli.graph", "agent_cli.micro"]
+packages = ["agent_cli", "agent_cli.acp", "agent_cli.graph", "agent_cli.micro"]
 
 [tool.setuptools.dynamic]
 version = { attr = "agent_cli.__version__" }

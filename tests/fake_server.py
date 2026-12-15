@@ -15,6 +15,7 @@ from typing import Callable, List, Optional, Union
 # A script entry is either a plain string (the assistant reply), a dict with
 # "content" and native "tool_calls" ([{"id", "name", "arguments"}]), or a
 # callable that receives (messages: list[dict]) and returns either of those.
+# A dict may also carry "reasoning": thinking sent apart, as reasoning_content.
 ScriptEntry = Union[str, dict, Callable[[List[dict]], Union[str, dict]]]
 
 
@@ -98,10 +99,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_stream(self, text, usage: bool = False):
+        reasoning = text.get("reasoning") if isinstance(text, dict) else None
         text, calls = _native(text)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if reasoning:
+            chunk = json.dumps({"choices": [{"delta": {"reasoning_content": reasoning},
+                                             "finish_reason": None}]})
+            self.wfile.write(f"data: {chunk}\n\n".encode())
         for i, c in enumerate(calls or []):  # as OpenAI does: id and name, then arguments
             first = {"index": i, "id": c["id"], "type": "function",
                      "function": {"name": c["function"]["name"], "arguments": ""}}
