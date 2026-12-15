@@ -101,13 +101,15 @@ def set_reporter(fn: Optional[Reporter]) -> None:
     _reporter = fn or _default_reporter
 
 
-def rich_reporter(console) -> Reporter:
-    """A reporter that prints to a rich Console: dim info, yellow warnings."""
+def rich_reporter(ui) -> Reporter:
+    """A reporter that shows notices in a UI (or rich Console): dim info, yellow warnings."""
     from .term import safe_markup
+    from .ui import as_ui
+    ui = as_ui(ui)
 
     def report(msg: str, level: str) -> None:
         style = "yellow" if level == "warn" else "dim"
-        console.print(f"[{style}]{safe_markup(msg)}[/{style}]")
+        ui.say(f"[{style}]{safe_markup(msg)}[/{style}]")
     return report
 
 

@@ -16,8 +16,10 @@ from rich.console import Console
 
 from .config import Config
 from .mathtext import plain_math
+from .ui import UI, TerminalUI
 
 console = Console()
+_ui = TerminalUI(lambda: console)
 
 # Shared rule: return only the rewritten text, nothing else. Local models love
 # to add "Here is your corrected text:" preambles, so we forbid them explicitly.
@@ -54,7 +56,7 @@ SLACK_PROMPT = (
 )
 
 
-def _run(cfg: Config, system: str, text: str) -> None:
+def _run(cfg: Config, system: str, text: str, ui: Optional[UI] = None) -> None:
     """Make one model call with the given system prompt and print the result."""
     from .agent import THINK_RE
     from .llm import chat, LLMError
@@ -63,27 +65,29 @@ def _run(cfg: Config, system: str, text: str) -> None:
         {"role": "system", "content": system},
         {"role": "user", "content": text},
     ]
+    ui = ui or _ui
     try:
-        with console.status("[dim]waiting for model...[/dim]"):
+        with ui.status("[dim]waiting for model...[/dim]"):
             reply = chat(cfg, messages)
     except LLMError as e:
-        console.print(f"[red]{e}[/red]")
+        ui.say(f"[red]{e}[/red]")
         return
     result = THINK_RE.sub("", reply.content).strip()
     if result:
         if plain_math(text) == text:  # LaTeX the user wrote is theirs to keep
             result = plain_math(result)
-        console.print(result, markup=False, highlight=False)
+        ui.say(result, markup=False, highlight=False)
     else:
-        console.print("[yellow]Empty reply from the model.[/yellow]")
+        ui.say("[yellow]Empty reply from the model.[/yellow]")
 
 
-def handle(cfg: Config, cmd: str, arg: str) -> bool:
+def handle(cfg: Config, cmd: str, arg: str, ui: Optional[UI] = None) -> bool:
     """Dispatch a writing command. Returns True if `cmd` was a writing command.
 
     `arg` is the text after the command word (may be empty, meaning the user
     passed no inline text).
     """
+    ui = ui or _ui
     if cmd == "/grammar":
         system, body = GRAMMAR_PROMPT, arg
     elif cmd == "/rephrase":
@@ -96,8 +100,8 @@ def handle(cfg: Config, cmd: str, arg: str) -> bool:
         # First word is the tone (e.g. "formal", "friendly"); rest is the text.
         parts = arg.split(None, 1)
         if len(parts) < 2:
-            console.print('[yellow]Usage: /tone <style> <text>  '
-                          '(e.g. /tone formal Can you send that over?)[/yellow]')
+            ui.say('[yellow]Usage: /tone <style> <text>  '
+                   '(e.g. /tone formal Can you send that over?)[/yellow]')
             return True
         tone, body = parts[0], parts[1]
         system = TONE_PROMPT.format(tone=tone)
@@ -105,8 +109,8 @@ def handle(cfg: Config, cmd: str, arg: str) -> bool:
         return False
 
     if not body.strip():
-        console.print(f"[yellow]Give some text: {cmd} <text>  "
-                      'or start a multi-line block with """[/yellow]')
+        ui.say(f"[yellow]Give some text: {cmd} <text>  "
+               'or start a multi-line block with """[/yellow]')
         return True
-    _run(cfg, system, body)
+    _run(cfg, system, body, ui=ui)
     return True

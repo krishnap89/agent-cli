@@ -34,8 +34,9 @@ class CheckResult:
 class Checker:
     """Run lint + Gradle compile on the changed files. No LLM."""
 
-    def __init__(self, cfg: Config, root: Path, android_info: Optional[dict], run_lint):
+    def __init__(self, cfg: Config, root: Path, android_info: Optional[dict], run_lint, ui=None):
         self.cfg = cfg
+        self.ui = ui  # None: the default spinner
         self.root = root
         self.android_info = android_info
         # Coder.run_lint(files) -> List[str]; reused as-is so built-in + custom
@@ -71,7 +72,7 @@ class Checker:
         tasks, _ = compile_tasks(files, modules, self.cfg.android_variant)
         if not tasks:
             return None
-        passed, output = run_gradle(self.root, tasks, self.cfg.gradle_args, self.cfg.compile_timeout)
+        passed, output = run_gradle(self.root, tasks, self.cfg.gradle_args, self.cfg.compile_timeout, self.ui)
         if passed:
             self._compiled = True
             return None

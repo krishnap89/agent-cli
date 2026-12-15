@@ -25,12 +25,14 @@ from rich.console import Console
 from .. import textfile
 from ..editblock import unified_diff
 from .loop import RunLogger
+from ..ui import UI, TerminalUI
 from .modelpick import model_for
 from .roles import (
     Locator, Keyworder, RelevanceGate, Analyst, Diagrammer, Writer, RoleError,
 )
 
 console = Console()
+_ui = TerminalUI(lambda: console)
 
 # The relevance gate (Locator result vs. request subject) is on by default so an
 # off-target analysis stops instead of documenting the wrong files. Set
@@ -119,8 +121,9 @@ def request_keywords(request: str) -> List[str]:
 class AnalysisOrchestrator:
     """Drive one read-only analysis run against a Coder's files (no edits)."""
 
-    def __init__(self, coder, call: Optional[Callable] = None):
+    def __init__(self, coder, call: Optional[Callable] = None, ui: Optional[UI] = None):
         self.coder = coder
+        self.ui = ui or _ui
         self.cfg = coder.cfg
         self.root = coder.root
         self._call = call or coder._call_model
@@ -159,7 +162,7 @@ class AnalysisOrchestrator:
         model = model_for(self.cfg, role_name)
         previous = self.cfg.model
         if self.cfg.auto_model:
-            console.print(f"[dim]  {role_name} \N{RIGHTWARDS ARROW} {model}[/dim]")
+            self.ui.say(f"[dim]  {role_name} \N{RIGHTWARDS ARROW} {model}[/dim]")
             if model != previous:
                 self.cfg.model = model
         try:
@@ -168,7 +171,7 @@ class AnalysisOrchestrator:
             self.cfg.model = previous
 
     def _banner(self, role: str) -> None:
-        console.print(f"[bold cyan]▸ {role}[/bold cyan]")
+        self.ui.say(f"[bold cyan]▸ {role}[/bold cyan]")
 
     # ---- entry point ----
 
@@ -182,7 +185,7 @@ class AnalysisOrchestrator:
         try:
             analysis, _ = self.analyst.run(request=request, file_blocks=self._file_blocks(files))
         except RoleError as e:
-            console.print(f"[red]Stopped: {e}[/red]")
+            self.ui.say(f"[red]Stopped: {e}[/red]")
             return False
 
         diagram = None
@@ -191,14 +194,14 @@ class AnalysisOrchestrator:
             try:
                 diagram, _ = self.diagrammer.run(request=request, analysis=analysis)
             except RoleError as e:
-                console.print(f"[yellow]Diagrammer produced no usable diagram ({e}); "
-                              "writing the analysis without one.[/yellow]")
+                self.ui.say(f"[yellow]Diagrammer produced no usable diagram ({e}); "
+                            "writing the analysis without one.[/yellow]")
 
         self._banner("Writer")
         try:
             document, _ = self.writer.run(request=request, analysis=analysis, diagram=diagram)
         except RoleError as e:
-            console.print(f"[red]Stopped: {e}[/red]")
+            self.ui.say(f"[red]Stopped: {e}[/red]")
             return False
 
         return self._write(request, document, files)
@@ -214,13 +217,13 @@ class AnalysisOrchestrator:
         # the map budget. The Locator runs last, choosing from the map + hits.
         hits = self._presearch(request)
         if hits:
-            console.print(f"[dim]Keyword search surfaced {len(hits)} file(s).[/dim]")
+            self.ui.say(f"[dim]Keyword search surfaced {len(hits)} file(s).[/dim]")
         self._banner("Locator")
         try:
             files, _ = self.locator.run(request=request, repo_map=repo_map,
                                         hits="\n".join(hits))
         except RoleError as e:
-            console.print(f"[red]Stopped: {e}[/red]")
+            self.ui.say(f"[red]Stopped: {e}[/red]")
             return []
         # Keep only files that exist and are not our own generated docs. The
         # pipeline reads source; it never creates a source file (invented paths
@@ -228,15 +231,15 @@ class AnalysisOrchestrator:
         kept = []
         for f in files:
             if not (self.root / f).exists():
-                console.print(f"[dim]Ignoring path that does not exist: {f}[/dim]")
+                self.ui.say(f"[dim]Ignoring path that does not exist: {f}[/dim]")
             elif self._is_own_output(f):
-                console.print(f"[dim]Ignoring our own analysis output: {f}[/dim]")
+                self.ui.say(f"[dim]Ignoring our own analysis output: {f}[/dim]")
             else:
                 kept.append(f)
         if not kept:
-            console.print("[yellow]Locator found no existing files to analyse.[/yellow]")
+            self.ui.say("[yellow]Locator found no existing files to analyse.[/yellow]")
             return []
-        console.print(f"[dim]Files: {', '.join(kept)}[/dim]")
+        self.ui.say(f"[dim]Files: {', '.join(kept)}[/dim]")
         if not self._is_relevant(request, kept):
             return []
         return kept
@@ -258,15 +261,15 @@ class AnalysisOrchestrator:
             (relevant, reason), _ = self.gate.run(
                 request=request, file_outline=self._file_outline(files))
         except RoleError as e:
-            console.print(f"[dim]Relevance gate gave no verdict ({e}); proceeding.[/dim]")
+            self.ui.say(f"[dim]Relevance gate gave no verdict ({e}); proceeding.[/dim]")
             return True
         if relevant:
-            console.print("[dim]Relevance: OK[/dim]")
+            self.ui.say("[dim]Relevance: OK[/dim]")
             return True
         note = f" {reason}" if reason else ""
-        console.print(f"[yellow]The files found do not match the request.{note}[/yellow]")
-        console.print("[dim]Nothing was written. Name the files or the exact area to analyse, "
-                      "or set AGENT_ANALYSIS_GATE=0 to analyse them anyway.[/dim]")
+        self.ui.say(f"[yellow]The files found do not match the request.{note}[/yellow]")
+        self.ui.say("[dim]Nothing was written. Name the files or the exact area to analyse, "
+                    "or set AGENT_ANALYSIS_GATE=0 to analyse them anyway.[/dim]")
         return False
 
     def _file_outline(self, files: List[str]) -> str:
@@ -326,13 +329,13 @@ class AnalysisOrchestrator:
         try:
             extra, _ = self.keyworder.run(request=request)
         except RoleError as e:
-            console.print(f"[dim]Keyworder gave no terms ({e}); using typed keywords only.[/dim]")
+            self.ui.say(f"[dim]Keyworder gave no terms ({e}); using typed keywords only.[/dim]")
             return terms
         added = [t for t in extra if t not in terms]
         for t in added:
             terms.append(t)
         if added:
-            console.print(f"[dim]Keyworder added: {', '.join(added)}[/dim]")
+            self.ui.say(f"[dim]Keyworder added: {', '.join(added)}[/dim]")
         # Cap the total so the grep sequence stays short even if both sources
         # are generous; deterministic terms come first, so they're never cut.
         return terms[:_PRESEARCH_MAX_TERMS + 10]
@@ -394,7 +397,7 @@ class AnalysisOrchestrator:
             old = textfile.read(p) if p.exists() else None
             data = textfile.encode(p, body)
         except textfile.NotEditable as e:
-            console.print(f"[red]Can't write {rel}: {e}.[/red]")
+            self.ui.say(f"[red]Can't write {rel}: {e}.[/red]")
             return False
         # One undo snapshot for the whole run, same shape the edit pipeline uses.
         changed: Dict[str, Optional[str]] = {}
@@ -408,8 +411,8 @@ class AnalysisOrchestrator:
             self.coder._all_files = None
 
         verb = "Updated" if old is not None else "Wrote"
-        console.print(f"\n[green]{verb} {rel} from {len(sources)} file(s).[/green]")
-        console.print(f"[dim]{rel} — /undo to remove it.[/dim]")
+        self.ui.say(f"\n[green]{verb} {rel} from {len(sources)} file(s).[/green]")
+        self.ui.say(f"[dim]{rel} — /undo to remove it.[/dim]")
         self.coder.history.append({"role": "user", "content": f"/analyze {request}"})
         self.coder.history.append(
             {"role": "assistant", "content": f"{verb} analysis document {rel}."})

@@ -21,6 +21,7 @@ from .config import Config
 from .input_reader import Confirm
 from .llm import LLMError, chat
 from .term import safe_markup
+from .ui import UI, as_ui
 
 # Intents the classifier can emit. "chat" means "not a special command: send it
 # to the normal loop" — the safe default.
@@ -121,7 +122,7 @@ def _clean_target(target: str) -> str:
 _LABELS = {TEST_GEN: "generate tests for", DOC_GEN: "generate docs for"}
 
 
-def route(cfg: Config, coder: Any, text: str, console: Console) -> bool:
+def route(cfg: Config, coder: Any, text: str, ui: "UI | Console") -> bool:
     """Try to route a natural-language message to a pipeline on `coder`.
 
     Returns True if it dispatched to test_gen/doc_gen (so the caller should not
@@ -131,10 +132,12 @@ def route(cfg: Config, coder: Any, text: str, console: Console) -> bool:
     back to its usual handling.
 
     `coder` must provide test_gen(target, method) and doc_gen(target).
+    `ui` is a UI, or a rich Console for the terminal.
     """
+    ui = as_ui(ui, lambda: Confirm)
     if not cfg.intent_routing or not looks_like_candidate(text):
         return False
-    with console.status("[dim]routing...[/dim]"):
+    with ui.status("[dim]routing...[/dim]"):
         intent = classify(cfg, text)
     if intent is None or intent.kind == CHAT:
         return False
@@ -143,8 +146,8 @@ def route(cfg: Config, coder: Any, text: str, console: Console) -> bool:
     detail = f"{label} {intent.target}"
     if intent.method:
         detail += f" (method {intent.method})"
-    console.print(f"[dim]\N{RIGHTWARDS ARROW} Detected: {safe_markup(detail)}[/dim]")
-    if not (cfg.auto_approve or Confirm.ask("Run this?", default=True)):
+    ui.say(f"[dim]\N{RIGHTWARDS ARROW} Detected: {safe_markup(detail)}[/dim]")
+    if not (cfg.auto_approve or ui.confirm("Run this?", default=True)):
         # Not what they meant: fall back so the message is handled as chat.
         return False
 

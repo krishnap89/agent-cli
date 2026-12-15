@@ -272,12 +272,13 @@ def run_gradle(
     tasks: List[str],
     gradle_args: str = "--offline --console=plain -q",
     timeout: int = 600,
+    ui=None,
 ) -> Tuple[bool, str]:
     """Run ./gradlew with the given tasks. Returns (passed, output)."""
     gradlew = root / "gradlew"
     cmd_parts = [str(gradlew)] + tasks + gradle_args.split()
     try:
-        with running("./gradlew " + " ".join(tasks)):
+        with running("./gradlew " + " ".join(tasks), ui):
             r = subprocess.run(
                 cmd_parts, cwd=root,
                 capture_output=True, text=True, timeout=timeout,

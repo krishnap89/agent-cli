@@ -63,7 +63,13 @@ Two more commands share the same server settings:
 | [Repo map and code graph](docs/repo-map-and-graph.md) | `/map`, `agent graph` for Kotlin, Swift and TS/JS |
 
 ## Extending
-Add a schema to TOOL_SCHEMAS in tools.py and a matching `t_<name>` method.
+Add a schema to TOOL_SCHEMAS in tools.py and a matching `t_<name>` method
+(and its kind in TOOL_KINDS).
+
+Everything `agent` and `coder` show or ask goes through `agent_cli/ui.py`: `Coder`,
+`Agent` and `Tools` take a `ui` (default `TerminalUI`, the Rich terminal). To drive
+them from another front end, implement `UI`: `say`, `status`, `confirm`, `stream`,
+`thought`, `tool_start` / `tool_done` and `plan`.
 
 ## Credits
 The change-style rules, risk note, `shortcut:` markers, the "what could be deleted"

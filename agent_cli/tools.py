@@ -1,6 +1,7 @@
 import difflib
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 from rich.console import Console
 from rich.prompt import Confirm
@@ -12,6 +13,7 @@ from .checks import relative_paths
 from .config import Config
 from .repomap import RepoMap
 from .term import reveal
+from .ui import UI, TerminalUI
 
 console = Console()
 
@@ -204,6 +206,15 @@ JIRA_TOOL_SCHEMAS = [
     },
 ]
 
+# What each tool does, for the UI: ACP-style kinds (read, edit, search, execute,
+# think, fetch, other). Unknown names are "other".
+TOOL_KINDS = {
+    "list_dir": "read", "repo_map": "read", "outline": "read", "read_file": "read",
+    "dependency_graph": "read", "search": "search", "jira_search": "search",
+    "write_file": "edit", "edit_file": "edit", "apply_patch": "edit",
+    "run_command": "execute", "todo": "think", "jira_issue": "fetch",
+}
+
 MAX_OUTPUT = 8_000  # chars returned to the model per tool call
 SEARCH_MAX_LINES = 40  # matching lines returned by search
 SEARCH_PER_FILE = 5    # matching lines per file
@@ -218,12 +229,16 @@ class ToolError(Exception):
 
 
 class Tools:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, ui: Optional[UI] = None):
         self.cfg = cfg
+        # Without a UI of its own it prints with this module's console, as before
+        self.ui = ui or TerminalUI(lambda: console, lambda: Confirm)
         self.root = cfg.workdir.resolve()
         self.repo_map = RepoMap(self.root)
         self._map_built = False
         self.todos: list[dict] = []  # session task list: {text, status}
+        # Files the last call changed: [{"path", "old_text" (None = new), "new_text"}]
+        self.last_diffs: list[dict] = []
 
     _DIFF_MAX_LINES = 60  # lines of a diff shown before a write is confirmed
     # Approvals bigger than this can scroll their start off screen, so Enter means no
@@ -232,7 +247,7 @@ class Tools:
 
     def ensure_map(self) -> RepoMap:
         """Build (or refresh from cache) the repo map; cheap after the first time."""
-        with console.status("[dim]indexing codebase for repo map...[/dim]"):
+        with self.ui.status("[dim]indexing codebase for repo map...[/dim]"):
             self.repo_map.build()
         self._map_built = True
         return self.repo_map
@@ -260,10 +275,10 @@ class Tools:
         plain = (preview_plain and shown == action and len(shown.expandtabs()) <= self._ENTER_YES_MAX_CHARS
                  and shown.count("\n") < self._ENTER_YES_MAX_LINES)
         if not plain:
-            console.print("[yellow]Hidden characters or a long action: read it all, "
-                          "then type y to allow.[/yellow]")
+            self.ui.say("[yellow]Hidden characters or a long action: read it all, "
+                        "then type y to allow.[/yellow]")
         # Text, not markup: markup and :emoji: codes would change what is approved
-        return Confirm.ask(Text.assemble(("Allow:", "yellow"), " ", shown), default=plain)
+        return self.ui.confirm(Text.assemble(("Allow:", "yellow"), " ", shown), default=plain)
 
     def _show_diff(self, rel: str, old_text: str, new_text: str) -> bool:
         """Print a colored, line-capped unified diff before a write is confirmed,
@@ -273,7 +288,7 @@ class Tools:
         if self.cfg.auto_approve:
             return True  # no human to show it to
         if old_text == new_text:
-            console.print(Text(f"{reveal(rel)}: no change", style="dim"))
+            self.ui.say(Text(f"{reveal(rel)}: no change", style="dim"))
             return True
         label = "new file" if old_text == "" else rel
         diff = list(difflib.unified_diff(
@@ -293,12 +308,15 @@ class Tools:
                 style = {"@": "cyan", "+": "green", "-": "red"}.get(line[:1], "dim")
                 body.append(Text(reveal(line), style=style))  # file content is not markup
                 shown += 1
-        console.print(Text.assemble((f"~ {reveal(rel)}", "yellow"), " ",
-                                    (f"(+{adds} -{dels})", "dim")))
-        console.print(Text("\n").join(body))
+        self.ui.say(Text.assemble((f"~ {reveal(rel)}", "yellow"), " ",
+                                  (f"(+{adds} -{dels})", "dim")))
+        self.ui.say(Text("\n").join(body))
         if shown >= self._DIFF_MAX_LINES:
-            console.print(f"[dim]... diff truncated ({self._DIFF_MAX_LINES} lines shown)[/dim]")
+            self.ui.say(f"[dim]... diff truncated ({self._DIFF_MAX_LINES} lines shown)[/dim]")
         return plain
+
+    def _diff_entry(self, p: Path, old_text: Optional[str], new_text: str) -> dict:
+        return {"path": p.relative_to(self.root).as_posix(), "old_text": old_text, "new_text": new_text}
 
     @staticmethod
     def _diff_lines(text: str) -> list:
@@ -311,6 +329,7 @@ class Tools:
         if fn is None:
             noun = "action" if self.cfg.tool_format == "action" else "tool"
             raise ToolError(f"Unknown {noun}: {name}")
+        self.last_diffs = []
         out = fn(**args)
         if len(out) > MAX_OUTPUT:
             out = out[:MAX_OUTPUT] + f"\n... [truncated {len(out) - MAX_OUTPUT} chars]"
@@ -352,12 +371,14 @@ class Tools:
 
     def t_write_file(self, path: str, content: str) -> str:
         p = self._resolve_sendable(path)
-        old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+        existed = p.exists()
+        old = p.read_text(encoding="utf-8", errors="replace") if existed else ""
         plain = self._show_diff(path, old, content)
         if not self._confirm(f"write {path} ({len(content)} chars)", plain):
             return "User denied the write."
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
+        self.last_diffs = [self._diff_entry(p, old if existed else None, content)]
         return f"Wrote {path}"
 
     def t_edit_file(self, path: str, old_str: str, new_str: str) -> str:
@@ -370,6 +391,7 @@ class Tools:
         if not self._confirm(f"edit {path}", plain):
             return "User denied the edit."
         p.write_text(text.replace(old_str, new_str), encoding="utf-8")
+        self.last_diffs = [self._diff_entry(p, text, text.replace(old_str, new_str))]
         return f"Edited {path}"
 
     def t_apply_patch(self, edits: list) -> str:
@@ -424,6 +446,7 @@ class Tools:
         for p, text in pending.items():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
+        self.last_diffs = [self._diff_entry(p, originals[p], text) for p, text in pending.items()]
         created = sorted(rel for rel, is_new in plan if is_new)
         changed = sorted(f for f in files if f not in created)
         parts = [f"Applied {len(edits)} edit(s)."]
@@ -566,7 +589,7 @@ class Tools:
         if not self._confirm(f"run `{command}`"):
             return "User denied the command."
         try:
-            with running(command):
+            with running(command, self.ui):
                 r = subprocess.run(
                     command, shell=True, cwd=self.root,
                     capture_output=True, text=True, timeout=120,

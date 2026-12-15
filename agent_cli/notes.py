@@ -8,7 +8,10 @@ from typing import Optional, Tuple
 
 from rich.console import Console
 
+from .ui import TerminalUI
+
 console = Console()
+_ui = TerminalUI(lambda: console)
 
 CANDIDATES = ["AGENT.md", "CONVENTIONS.md", ".agent/notes.md"]
 
@@ -52,7 +55,7 @@ def find_notes(workdir: Path, env_path: str = "") -> Optional[Path]:
 
 
 def load_notes(workdir: Path, env_path: str = "", max_chars: int = 3000,
-               warn_once: bool = True) -> Tuple[Optional[Path], str]:
+               warn_once: bool = True, ui=None) -> Tuple[Optional[Path], str]:
     """Load the notes file content, truncating if needed.
 
     Returns (path_or_None, content). Content is empty string if no file found.
@@ -68,8 +71,8 @@ def load_notes(workdir: Path, env_path: str = "", max_chars: int = 3000,
         full_len = len(text)
         text = text[:max_chars] + "\n...(truncated)..."
         if warn_once:
-            console.print(f"[yellow]Project notes file is too long ({full_len} chars), "
-                          f"truncated to {max_chars}. Consider shortening it.[/yellow]")
+            (ui or _ui).say(f"[yellow]Project notes file is too long ({full_len} chars), "
+                            f"truncated to {max_chars}. Consider shortening it.[/yellow]")
     return path, text
 
 

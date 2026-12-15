@@ -29,6 +29,7 @@ from ..editblock import unified_diff
 from ..mathtext import plain_math
 from ..risk import CheckFacts, callers_not_updated, is_graph_file, risk_note
 from .checker import Checker, CheckResult
+from ..ui import UI, TerminalUI
 from .modelpick import model_for
 from .roles import (
     Locator, Planner, Editor, Fixer, Reviewer, Summarizer,
@@ -36,6 +37,7 @@ from .roles import (
 )
 
 console = Console()
+_ui = TerminalUI(lambda: console)
 
 # Max Fixer rounds per step after the first check. Read from the environment so
 # it sits with the other AGENT_* knobs; falls back to cfg.max_fix_attempts.
@@ -100,15 +102,17 @@ class RunLogger:
 class MicroOrchestrator:
     """Drive one micro-agent run against a Coder's files and checks."""
 
-    def __init__(self, coder, call: Optional[Callable] = None, checker: Optional[Checker] = None):
+    def __init__(self, coder, call: Optional[Callable] = None, checker: Optional[Checker] = None,
+                 ui: Optional[UI] = None):
         self.coder = coder
+        self.ui = ui or _ui
         self.cfg = coder.cfg
         self.root = coder.root
         # Reuse the coder's model caller (handles streaming, retries, think-strip)
         # unless a fake is injected for tests.
         self._call = call or coder._call_model
         self.checker = checker or Checker(
-            self.cfg, self.root, coder.android_info, coder.run_lint,
+            self.cfg, self.root, coder.android_info, coder.run_lint, ui,
         )
         self.logger = RunLogger(self.root)
         # New files this run created as empty placeholders, so we can remove any
@@ -161,7 +165,7 @@ class MicroOrchestrator:
             self.cfg.model = previous
 
     def _banner_model(self, role_name: str, model: str) -> None:
-        console.print(f"[dim]  {role_name} \N{RIGHTWARDS ARROW} {model}[/dim]")
+        self.ui.say(f"[dim]  {role_name} \N{RIGHTWARDS ARROW} {model}[/dim]")
 
     @property
     def _fix_rounds(self) -> int:
@@ -181,7 +185,7 @@ class MicroOrchestrator:
     def _banner(self, role: str, round_no: Optional[int] = None, extra: str = "") -> None:
         rnd = f" · round {round_no}" if round_no is not None else ""
         tail = f" {extra}" if extra else ""
-        console.print(f"[bold cyan]▸ {role}[/bold cyan][dim]{rnd}{tail}[/dim]")
+        self.ui.say(f"[bold cyan]▸ {role}[/bold cyan][dim]{rnd}{tail}[/dim]")
 
     # ---- entry point ----
 
@@ -191,20 +195,20 @@ class MicroOrchestrator:
         try:
             steps = self._locate_and_plan(request)
         except RoleError as e:
-            console.print(f"[red]Stopped: {e}[/red]")
+            self.ui.say(f"[red]Stopped: {e}[/red]")
             return False
         if steps is None:
             return False
 
         for i, step in enumerate(steps, 1):
-            console.print(f"[dim]Step {i}/{len(steps)}: {plain_math(step.summary)}[/dim]")
+            self.ui.say(f"[dim]Step {i}/{len(steps)}: {plain_math(step.summary)}[/dim]")
             if not self._run_step(step, changed):
                 break  # a hard stop inside the step (bad format or repeated error)
 
         self._cleanup_empty_created()
 
         if not changed:
-            console.print("[yellow]No files were changed.[/yellow]")
+            self.ui.say("[yellow]No files were changed.[/yellow]")
             return False
 
         self._finish(request, changed)
@@ -218,7 +222,7 @@ class MicroOrchestrator:
                 if p.exists() and p.read_text(encoding="utf-8", errors="replace").strip() == "":
                     p.unlink()
                     self.coder.editable.pop(f, None)
-                    console.print(f"[dim]Removed unused empty file {f}[/dim]")
+                    self.ui.say(f"[dim]Removed unused empty file {f}[/dim]")
             except OSError:
                 pass
 
@@ -229,7 +233,7 @@ class MicroOrchestrator:
         if fast is not None:
             if not self._all_editable([fast]):
                 return None
-            console.print(f"[dim]Fast path: editing {fast} (skipping Locator and Planner)[/dim]")
+            self.ui.say(f"[dim]Fast path: editing {fast} (skipping Locator and Planner)[/dim]")
             return [PlanStep(summary=request, files=[fast])]
 
         self._banner("Locator")
@@ -243,13 +247,13 @@ class MicroOrchestrator:
             if (self.root / f).exists() or f in self.coder.editable:
                 kept.append(f)
             elif self._plausible_new_path(f):
-                console.print(f"[dim]New file to create: {f}[/dim]")
+                self.ui.say(f"[dim]New file to create: {f}[/dim]")
                 kept.append(f)
             else:
-                console.print(f"[dim]Ignoring implausible path from Locator: {f}[/dim]")
+                self.ui.say(f"[dim]Ignoring implausible path from Locator: {f}[/dim]")
         files = kept
         if not files:
-            console.print("[yellow]Locator found no files to edit or create.[/yellow]")
+            self.ui.say("[yellow]Locator found no files to edit or create.[/yellow]")
             return None
         if not self._all_editable(files):
             return None
@@ -263,15 +267,15 @@ class MicroOrchestrator:
                 self._created.append(f)
             if f not in self.coder.editable:
                 self.coder.add([f])
-        console.print(f"[dim]Files: {', '.join(files)}[/dim]")
+        self.ui.say(f"[dim]Files: {', '.join(files)}[/dim]")
 
         self._banner("Planner")
         steps, _ = self.planner.run(request=request, files=files)
         steps = self._validate_steps(steps, files, request)
         if not steps:
-            console.print("[yellow]No usable plan steps after validation.[/yellow]")
+            self.ui.say("[yellow]No usable plan steps after validation.[/yellow]")
             return None
-        console.print(f"[dim]{len(steps)} step(s) planned.[/dim]")
+        self.ui.say(f"[dim]{len(steps)} step(s) planned.[/dim]")
         return steps
 
     def _all_editable(self, files: List[str]) -> bool:
@@ -280,7 +284,7 @@ class MicroOrchestrator:
         for f in files:
             why = textfile.problem(self.root / f)
             if why:
-                console.print(f"[red]Can't edit {escape(f)}: {escape(why)}. Nothing was changed.[/red]")
+                self.ui.say(f"[red]Can't edit {escape(f)}: {escape(why)}. Nothing was changed.[/red]")
                 ok = False
         return ok
 
@@ -303,8 +307,8 @@ class MicroOrchestrator:
                 for f in s.files:
                     (kept if self._norm_one(f) in allowed else dropped).append(f)
                 if dropped:
-                    console.print(f"[dim]Planner referenced unknown path(s): "
-                                  f"{', '.join(dropped)} — not among the located files.[/dim]")
+                    self.ui.say(f"[dim]Planner referenced unknown path(s): "
+                                f"{', '.join(dropped)} — not among the located files.[/dim]")
                 if kept:
                     out.append(PlanStep(summary=s.summary, files=kept))
             return out
@@ -315,8 +319,8 @@ class MicroOrchestrator:
 
         # Every step named only unknown files. Give the Planner one corrective
         # pass with the located files spelled out, then take whatever is valid.
-        console.print("[yellow]Plan referenced no located files; asking the Planner "
-                      "to re-plan against them.[/yellow]")
+        self.ui.say("[yellow]Plan referenced no located files; asking the Planner "
+                    "to re-plan against them.[/yellow]")
         try:
             retry_steps, _ = self.planner.run(
                 request=f"{request}\n\nUse ONLY these exact file paths: {', '.join(located)}",
@@ -357,7 +361,7 @@ class MicroOrchestrator:
                 graph_facts=self._graph_facts(step),
             )
         except RoleError as e:
-            console.print(f"[red]Stopped: {e}[/red]")
+            self.ui.say(f"[red]Stopped: {e}[/red]")
             return False
         if self.editor.last_risk:
             self._model_risks.append(self.editor.last_risk)
@@ -378,8 +382,8 @@ class MicroOrchestrator:
             if ok or notes is None:
                 return True
             if review_round >= self._review_rounds:
-                console.print(f"[yellow]Reviewer still flags this step after "
-                              f"{self._review_rounds} review round(s); keeping the edits.[/yellow]")
+                self.ui.say(f"[yellow]Reviewer still flags this step after "
+                            f"{self._review_rounds} review round(s); keeping the edits.[/yellow]")
                 return True
 
             # Feed the Reviewer's note back as a fix target.
@@ -393,7 +397,7 @@ class MicroOrchestrator:
                     default_path=default, symbols=self._symbol_context(step),
                 )
             except RoleError as e:
-                console.print(f"[red]Stopped: {e}[/red]")
+                self.ui.say(f"[red]Stopped: {e}[/red]")
                 return True  # keep what we have; the edits already compile
             apply_errors = self._apply_scoped(fix_blocks, changed, allowed) + fix_problems
         return True
@@ -413,24 +417,24 @@ class MicroOrchestrator:
             if apply_errors:
                 detail = "\n\n".join(apply_errors)
                 result = CheckResult(ok=False, signature=_apply_signature(detail), detail=detail)
-                console.print(f"[yellow]{len(apply_errors)} edit(s) did not apply.[/yellow]")
+                self.ui.say(f"[yellow]{len(apply_errors)} edit(s) did not apply.[/yellow]")
             else:
                 self._banner("Checker", round_no=round_no)
                 result = self.checker.check(step_files)
                 self._step_checks[-1] = result  # keep each step's latest result
             if result.ok:
-                console.print("[dim]Checks passed.[/dim]")
+                self.ui.say("[dim]Checks passed.[/dim]")
                 return True
             if not apply_errors:
-                console.print(f"[yellow]Check failed:[/yellow]\n{result.detail[-1500:]}")
+                self.ui.say(f"[yellow]Check failed:[/yellow]\n{result.detail[-1500:]}")
 
             if result.signature in seen_signatures:
-                console.print("[red]The same error came back; stopping this step.[/red]")
+                self.ui.say("[red]The same error came back; stopping this step.[/red]")
                 return False
             seen_signatures.add(result.signature)
 
             if round_no >= self._fix_rounds:
-                console.print(f"[red]Still failing after {self._fix_rounds} fix round(s).[/red]")
+                self.ui.say(f"[red]Still failing after {self._fix_rounds} fix round(s).[/red]")
                 return True  # keep the edits; the developer can /undo
 
             self._banner("Fixer", round_no=round_no + 1)
@@ -441,7 +445,7 @@ class MicroOrchestrator:
                     default_path=default, symbols=self._symbol_context(step),
                 )
             except RoleError as e:
-                console.print(f"[red]Stopped: {e}[/red]")
+                self.ui.say(f"[red]Stopped: {e}[/red]")
                 return False
             # Carry any still-failing blocks into the next iteration so the loop
             # keeps fixing the apply failure; an empty list means the Fixer's
@@ -458,12 +462,12 @@ class MicroOrchestrator:
         try:
             (ok, notes), _ = self.reviewer.run(step=step, diff=diff)
         except RoleError as e:
-            console.print(f"[dim]Reviewer gave no usable verdict ({e}); keeping the edits.[/dim]")
+            self.ui.say(f"[dim]Reviewer gave no usable verdict ({e}); keeping the edits.[/dim]")
             return True, None
         if ok:
-            console.print("[dim]Reviewer: OK[/dim]")
+            self.ui.say("[dim]Reviewer: OK[/dim]")
         else:
-            console.print(f"[yellow]Reviewer flagged: {plain_math(notes or '(no note)')}[/yellow]")
+            self.ui.say(f"[yellow]Reviewer flagged: {plain_math(notes or '(no note)')}[/yellow]")
         return ok, notes
 
     # ---- finish: diffs + Summarizer ----
@@ -486,14 +490,14 @@ class MicroOrchestrator:
             summary, _ = self.summarizer.run(request=request, diff=combined)
         except RoleError:
             summary = f"Changed {len(changed)} file(s): {', '.join(changed)}."
-        console.print(f"\n[green]{plain_math(summary)}[/green]")
+        self.ui.say(f"\n[green]{plain_math(summary)}[/green]")
         model_line = "; ".join(dict.fromkeys(self._model_risks))
         try:
             note = risk_note(self._check_facts(), callers_not_updated(self.root, changed), model_line)
         except Exception as e:  # advisory; the run's edits are already saved
             note = f"Risk: (note unavailable: {e})"
-        console.print(f"[dim]{escape(note)}[/dim]", highlight=False)
-        console.print(f"[dim]Changed {', '.join(changed)} — /undo to revert the whole run.[/dim]")
+        self.ui.say(f"[dim]{escape(note)}[/dim]", highlight=False)
+        self.ui.say(f"[dim]Changed {', '.join(changed)} — /undo to revert the whole run.[/dim]")
         self.coder.history.append({"role": "user", "content": f"/micro {request}"})
         self.coder.history.append({"role": "assistant", "content": summary})
 
@@ -519,7 +523,7 @@ class MicroOrchestrator:
             graph, _ = load_graph(self.root)
             return edit_facts(graph, list(step.files), step.summary)
         except Exception as e:  # the facts are advisory; never break a run
-            console.print(f"[dim]Graph facts unavailable: {e}[/dim]")
+            self.ui.say(f"[dim]Graph facts unavailable: {e}[/dim]")
             return ""
 
     def _touched(self, step: PlanStep, changed: Dict[str, Optional[str]]) -> List[str]:

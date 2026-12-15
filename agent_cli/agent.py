@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from typing import Optional
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -13,11 +14,13 @@ from .mathtext import plain_math
 from .notes import load_notes
 from .repomap import RepoMap
 from .term import safe_markup, safe_text
-from .tools import TOOL_SCHEMAS, JIRA_TOOL_SCHEMAS, Tools
+from .tools import TOOL_KINDS, TOOL_SCHEMAS, JIRA_TOOL_SCHEMAS, Tools
+from .ui import KIND_COLORS, UI, TerminalUI, summarize
 from .usage import TurnUsage
 from .jira import is_configured as is_jira_configured
 
 console = Console(emoji=False)  # :codes: in model text are not emoji
+_ui = TerminalUI(lambda: console)  # looked up per call, so a swapped console is used
 
 _CALL_RE = re.compile(XML_CALL)
 # What to hide from the user: whole calls, and a broken one to the end of the reply
@@ -70,7 +73,7 @@ def thinking_gist(reasoning: str, content: str) -> str:
 CODE_RE = re.compile(r"(```[\s\S]*?(?:```|$)|`[^`\n]*`)")
 
 
-def show(text: str, math: bool = True) -> None:
+def show(text: str, math: bool = True, ui: Optional[UI] = None) -> None:
     """Print as markdown. rich silently drops HTML-like text (e.g. <div>),
     so escape '<' everywhere except inside code, where it already shows fine.
     math=False is for text that has already been through plain_math."""
@@ -78,7 +81,7 @@ def show(text: str, math: bool = True) -> None:
         text = plain_math(text)
     parts = CODE_RE.split(safe_text(text))
     safe = "".join(p if i % 2 else p.replace("<", "&lt;") for i, p in enumerate(parts))
-    console.print(Markdown(safe))
+    (ui or _ui).say(Markdown(safe))
 
 
 # Newer Qwen models (Qwen3-Coder, Qwen3.5+) are trained on an XML tool-call format:
@@ -628,11 +631,15 @@ def _looks_like_file_body(text: str) -> bool:
 
 
 class Agent:
-    def __init__(self, cfg: Config, chat_only: bool = False):
+    ui: UI = _ui
+
+    def __init__(self, cfg: Config, chat_only: bool = False, ui: Optional[UI] = None):
         self.cfg = cfg
-        self.tools = Tools(cfg)
+        self.ui = ui or _ui
+        self.tools = Tools(cfg, ui)  # no UI given: Tools keeps its own console
         self._map_text = ""  # stays empty until /map: startup never indexes
         self._call_seq = 0  # numbers the ids given to native calls that came without one
+        self._ui_seq = 0  # numbers the ids the UI gets for calls that have none
         self.set_mode(chat_only)
 
     def set_mode(self, chat_only: bool) -> None:
@@ -703,25 +710,25 @@ class Agent:
         tool_specs = native_tool_specs(self.cfg) if native else None
         for _ in range(self.cfg.max_turns):
             try:
-                with console.status("[dim]waiting for model...[/dim]") as status:
+                with self.ui.status("[dim]waiting for model...[/dim]") as status:
                     def progress(phase: str, chars: int) -> None:
                         status.update(f"[dim]{phase}... ({chars} chars)[/dim]")
 
                     def retry(err: str, attempt: int, wait: float) -> None:
-                        console.print(f"[yellow]{safe_markup(err.splitlines()[0][:150])}[/yellow]")
-                        console.print(f"[dim]Retrying in {wait:.0f}s (attempt {attempt + 1})...[/dim]")
+                        self.ui.say(f"[yellow]{safe_markup(err.splitlines()[0][:150])}[/yellow]")
+                        self.ui.say(f"[dim]Retrying in {wait:.0f}s (attempt {attempt + 1})...[/dim]")
 
                     # stop the model from inventing tool results
                     stop = None if self.chat_only else [f"<{response_tag(self.cfg)}>"]
                     reply = chat(self.cfg, self.messages, stop=stop,
                                  on_progress=progress, on_retry=retry,
                                  tool_format="" if self.chat_only else self.cfg.tool_format,
-                                 tools=tool_specs)
+                                 tools=tool_specs, on_delta=self.ui.stream)
             except LLMError as e:
-                console.print(f"[red]{safe_markup(str(e))}[/red]")
+                self.ui.say(f"[red]{safe_markup(str(e))}[/red]")
                 if native and str(e).startswith(("HTTP 400", "HTTP 422")) and "tool" in str(e).lower():
-                    console.print("[yellow]The server may not support native tool calling. "
-                                  "Switch with /format xml or /format action.[/yellow]")
+                    self.ui.say("[yellow]The server may not support native tool calling. "
+                                "Switch with /format xml or /format action.[/yellow]")
                 self.messages.pop() if self.messages[-1]["role"] == "user" else None
                 return
             self._usage.add(reply)
@@ -729,7 +736,7 @@ class Agent:
             if self.cfg.show_thinking:
                 gist = thinking_gist(reply.reasoning, reply.content)
                 if gist:
-                    console.print(f"[dim]\N{THOUGHT BALLOON} {safe_markup(gist)}[/dim]")
+                    self.ui.thought(gist)
             cut_off = reply.finish_reason in CUT_OFF_REASONS
             native_msg = None  # the assistant message, in native format
             if self.chat_only:  # no tools: show everything as-is
@@ -772,7 +779,7 @@ class Agent:
             if not text and not errors and not calls:
                 # Empty reply: explain why instead of returning silently.
                 if reply.finish_reason == "length":
-                    console.print(
+                    self.ui.say(
                         f"[yellow]Model ran out of tokens (max_tokens={self.cfg.max_tokens}) "
                         "before answering, probably while thinking. "
                         "Raise AGENT_MAX_TOKENS.[/yellow]"
@@ -781,7 +788,7 @@ class Agent:
                 thought_only = bool(reply.reasoning.strip())
                 if not nudged:
                     nudged = True
-                    console.print("[dim](empty reply, asking the model again)[/dim]")
+                    self.ui.say("[dim](empty reply, asking the model again)[/dim]")
                     self.messages.append({"role": "assistant", "content": "(no reply)"})
                     if self.chat_only:
                         nudge = "You sent an empty reply. Please answer the question."
@@ -800,32 +807,32 @@ class Agent:
                         nudge = "You sent an empty reply. Either make a tool call or answer the question."
                     self.messages.append({"role": "user", "content": nudge})
                     continue
-                console.print("[yellow]Model returned an empty reply twice.[/yellow]")
+                self.ui.say("[yellow]Model returned an empty reply twice.[/yellow]")
                 if thought_only and not self.cfg.keep_special_tokens:
-                    console.print("[yellow]It only produced thinking text: the server is probably "
-                                  "stripping the tool-call markup. Unset AGENT_KEEP_SPECIAL_TOKENS "
-                                  "(or set it to 1).[/yellow]")
+                    self.ui.say("[yellow]It only produced thinking text: the server is probably "
+                                "stripping the tool-call markup. Unset AGENT_KEEP_SPECIAL_TOKENS "
+                                "(or set it to 1).[/yellow]")
                 elif thought_only:
-                    console.print("[yellow]It only produced thinking text. Try AGENT_THINKING=0, "
-                                  "or AGENT_STREAM=0 AGENT_DEBUG=1 to see the raw response.[/yellow]")
+                    self.ui.say("[yellow]It only produced thinking text. Try AGENT_THINKING=0, "
+                                "or AGENT_STREAM=0 AGENT_DEBUG=1 to see the raw response.[/yellow]")
                 else:
-                    console.print("[yellow]Try rephrasing, or run with AGENT_DEBUG=1 to see the "
-                                  "raw response.[/yellow]")
+                    self.ui.say("[yellow]Try rephrasing, or run with AGENT_DEBUG=1 to see the "
+                                "raw response.[/yellow]")
                 if native:
-                    console.print("[yellow]If this model does it often, try the text formats: "
-                                  "/format xml or /format action[/yellow]")
+                    self.ui.say("[yellow]If this model does it often, try the text formats: "
+                                "/format xml or /format action[/yellow]")
                 elif not self.chat_only and self.cfg.tool_format != "action":
-                    console.print("[yellow]If this model does it often, switch to the action "
-                                  "format: /format action[/yellow]")
+                    self.ui.say("[yellow]If this model does it often, switch to the action "
+                                "format: /format action[/yellow]")
                 return
 
             self.messages.append(native_msg or {"role": "assistant", "content": text})
             if visible:
-                show(visible)
+                show(visible, ui=self.ui)
             if cut_off:
                 why = ("the connection closed early" if reply.finish_reason == "incomplete"
                        else "raise AGENT_MAX_TOKENS")
-                console.print(f"[yellow](reply was cut off: {why})[/yellow]")
+                self.ui.say(f"[yellow](reply was cut off: {why})[/yellow]")
 
             if not calls and not errors:
                 # The model sometimes answers a "create a file" request by printing
@@ -834,8 +841,8 @@ class Agent:
                 if (not self.chat_only and not file_nudged
                         and _asks_to_create_file(prompt) and _looks_like_file_body(text)):
                     file_nudged = True
-                    console.print("[dim](model printed file content instead of writing it; "
-                                  "asking it to write the file)[/dim]")
+                    self.ui.say("[dim](model printed file content instead of writing it; "
+                                "asking it to write the file)[/dim]")
                     if self.cfg.tool_format == "action":
                         how = ("Write it now in exactly this form, with no code fence:\n"
                                f"ACTION write_file path=<path>\n{CONTENT_OPEN}\n"
@@ -854,7 +861,7 @@ class Agent:
                                     "A code block does nothing on its own. " + how),
                     })
                     continue
-                self._print_footer(started, tool_count, self._token_line())
+                self._print_footer(started, tool_count, self._token_line(), self.ui)
                 return  # plain answer = done
 
             if native:
@@ -872,14 +879,15 @@ class Agent:
             tool_count += len(calls)
             self.messages.append({"role": "user", "content": "\n".join(results)})
 
-        console.print("[red]Stopped: hit max_turns.[/red]")
-        self._print_footer(started, tool_count, self._token_line())
+        self.ui.say("[red]Stopped: hit max_turns.[/red]")
+        self._print_footer(started, tool_count, self._token_line(), self.ui)
 
     def _token_line(self) -> str:
         return (self._usage.line() or "") if self.cfg.usage else ""
 
     @staticmethod
-    def _print_footer(started: float, tool_count: int, tokens: str = "") -> None:
+    def _print_footer(started: float, tool_count: int, tokens: str = "",
+                      ui: Optional[UI] = None) -> None:
         """Close a turn with how long it took, how much work it did and its tokens."""
         elapsed = time.monotonic() - started
         took = f"{elapsed:.1f}s" if elapsed < 60 else f"{elapsed / 60:.1f}m"
@@ -888,7 +896,7 @@ class Agent:
             line += f", {tool_count} tool call{'' if tool_count == 1 else 's'}"
         if tokens:
             line += f" · {tokens}"
-        console.print(f"[dim]{line}[/dim]", highlight=False)
+        (ui or _ui).say(f"[dim]{line}[/dim]", highlight=False)
 
     @staticmethod
     def _from_native(tool_calls: list) -> tuple[list[dict], list[str]]:
@@ -939,11 +947,9 @@ class Agent:
 
     # Color tool calls by what they do, so the eye parses the stream faster:
     # reads/search are safe (cyan), writes mutate files (yellow), commands run
-    # arbitrary shell (magenta).
-    _TOOL_COLORS = {
-        "write_file": "yellow", "edit_file": "yellow", "apply_patch": "yellow",
-        "run_command": "magenta", "todo": "blue",
-    }
+    # arbitrary shell (magenta). TerminalUI colors by kind; this is the result by name.
+    _TOOL_COLORS = {name: KIND_COLORS[kind] for name, kind in TOOL_KINDS.items()
+                    if kind in KIND_COLORS}
 
     def _run_tool(self, call: dict) -> str:
         """Run a call and wrap its result for a text format."""
@@ -952,8 +958,12 @@ class Agent:
     def _exec_tool(self, call: dict) -> str:
         """Run a call, show it, and return its output (or the error)."""
         name, args = str(call["name"]), call["arguments"]
-        color = self._TOOL_COLORS.get(name, "cyan")
-        console.print(f"[{color}]> {safe_markup(name)}[/{color}] [dim]{safe_markup(json.dumps(args)[:120])}[/dim]")
+        call_id = call.get("id")
+        if not call_id:
+            self._ui_seq += 1
+            call_id = f"tool_{self._ui_seq}"
+        self.ui.tool_start(call_id, name, TOOL_KINDS.get(name, "other"), json.dumps(args))
+        self.tools.last_diffs = []
         try:
             output = self.tools.run(name, args)
         except Exception as e:  # goes back to the model; Ctrl-C still gets through
@@ -962,32 +972,17 @@ class Agent:
                 # Python 3.10+ puts the class in argument errors: "Tools.t_search() ..."
                 message = message.replace("Tools.t_", "")
             output = relative_paths(f"Error: {message}", self.tools.root)
-            console.print(f"[red]{safe_markup(output)}[/red]")
+            self.ui.tool_done(call_id, "failed", output)
         else:
-            console.print(f"  [dim]{safe_markup(self._summarize(name, output))}[/dim]")
+            self.ui.tool_done(call_id, "completed", output, self.tools.last_diffs or None)
+            if name == "todo":
+                self.ui.plan([{"content": t["text"],
+                               "status": "completed" if t["status"] == "done" else t["status"]}
+                              for t in self.tools.todos])
         return output
 
     def _wrap_result(self, body: str) -> str:
         tag = response_tag(self.cfg)
         return f"<{tag}>\n{body}\n</{tag}>"
 
-    @staticmethod
-    def _summarize(name: str, output: str) -> str:
-        """One-line gist of a tool result, so the user can follow the agent's
-        work instead of watching silent tool calls scroll past."""
-        text = output.strip()
-        if not text:
-            return "(no output)"
-        first = text.splitlines()[0].strip()
-        lines = text.count("\n") + 1
-        if name in ("search", "repo_map", "dependency_graph", "outline"):
-            # these already lead with a count/header line
-            return first[:160]
-        if name == "read_file":
-            return f"{lines} lines"
-        if name == "list_dir":
-            return f"{lines} entr{'y' if lines == 1 else 'ies'}"
-        if name in ("write_file", "edit_file", "apply_patch", "todo", "run_command"):
-            return first[:160]
-        # default: first line, plus a hint if there's more
-        return first[:160] + (f" (+{lines - 1} more lines)" if lines > 1 else "")
+    _summarize = staticmethod(summarize)

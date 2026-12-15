@@ -21,10 +21,12 @@ from typing import Callable, List, Optional
 from rich.console import Console
 
 from ..mathtext import plain_math
+from ..ui import UI, TerminalUI
 from .analysis import AnalysisOrchestrator
 from .roles import Planner, PlanStep, RoleError
 
 console = Console()
+_ui = TerminalUI(lambda: console)
 
 
 def _issue_to_request(fields: dict) -> str:
@@ -47,31 +49,32 @@ def _issue_to_request(fields: dict) -> str:
 class JiraPlanOrchestrator:
     """Turn one Jira issue into an ordered subtask plan (read-only)."""
 
-    def __init__(self, coder, call: Optional[Callable] = None):
+    def __init__(self, coder, call: Optional[Callable] = None, ui: Optional[UI] = None):
         self.coder = coder
+        self.ui = ui or _ui
         self.cfg = coder.cfg
         # Reuse the analysis pipeline's locate machinery (presearch + Locator +
         # relevance gate + banners/logging) rather than re-implementing it.
-        self._analysis = AnalysisOrchestrator(coder, call=call)
+        self._analysis = AnalysisOrchestrator(coder, call=call, ui=ui)
         self.planner = Planner(self._analysis._run_role("Planner"))
 
     def run(self, key: str) -> bool:
         """Fetch issue `key`, plan it, and print the subtasks. Returns True on success."""
         from .. import jira
         if not jira.is_configured(self.cfg):
-            console.print("[yellow]Jira is not configured. Set AGENT_JIRA_URL, "
-                          "AGENT_JIRA_EMAIL and AGENT_JIRA_TOKEN.[/yellow]")
+            self.ui.say("[yellow]Jira is not configured. Set AGENT_JIRA_URL, "
+                        "AGENT_JIRA_EMAIL and AGENT_JIRA_TOKEN.[/yellow]")
             return False
 
-        console.print(f"[dim]Fetching {key.strip().upper()} from Jira...[/dim]")
+        self.ui.say(f"[dim]Fetching {key.strip().upper()} from Jira...[/dim]")
         try:
             fields = jira.get_issue_fields(self.cfg, key)
         except jira.JiraError as e:
-            console.print(f"[red]Jira error: {e}[/red]")
+            self.ui.say(f"[red]Jira error: {e}[/red]")
             return False
 
-        console.print(f"[bold]{fields['key']}[/bold]: {fields['summary']} "
-                      f"[dim]({fields['status'] or 'no status'})[/dim]")
+        self.ui.say(f"[bold]{fields['key']}[/bold]: {fields['summary']} "
+                    f"[dim]({fields['status'] or 'no status'})[/dim]")
         request = _issue_to_request(fields)
         from .. import redact
         redact.note_untrusted(request, "jira")
@@ -83,24 +86,24 @@ class JiraPlanOrchestrator:
         # new feature may touch no existing file), so we plan either way and just
         # note it when the repo gave us nothing to anchor on.
         if not files:
-            console.print("[dim]No existing files matched the ticket; planning without "
-                          "file anchors.[/dim]")
+            self.ui.say("[dim]No existing files matched the ticket; planning without "
+                        "file anchors.[/dim]")
 
         self._analysis._banner("Planner")
         try:
             steps, _ = self.planner.run(request=request, files=files)
         except RoleError as e:
-            console.print(f"[red]Stopped: {e}[/red]")
+            self.ui.say(f"[red]Stopped: {e}[/red]")
             return False
 
         self._print_plan(fields["key"], steps)
         return True
 
     def _print_plan(self, key: str, steps: List[PlanStep]) -> None:
-        console.print(f"\n[green]{len(steps)} subtask(s) for {key}:[/green]")
+        self.ui.say(f"\n[green]{len(steps)} subtask(s) for {key}:[/green]")
         for i, step in enumerate(steps, 1):
-            console.print(f"[bold]{i}.[/bold] {plain_math(step.summary)}")
+            self.ui.say(f"[bold]{i}.[/bold] {plain_math(step.summary)}")
             if step.files:
-                console.print(f"   [dim]{', '.join(step.files)}[/dim]")
-        console.print(f"\n[dim]Read-only plan. Run /micro to implement a step, or "
-                      f"jira_issue(key=\"{key}\") in agent mode for the full ticket.[/dim]")
+                self.ui.say(f"   [dim]{', '.join(step.files)}[/dim]")
+        self.ui.say(f"\n[dim]Read-only plan. Run /micro to implement a step, or "
+                    f"jira_issue(key=\"{key}\") in agent mode for the full ticket.[/dim]")

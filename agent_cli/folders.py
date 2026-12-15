@@ -16,6 +16,7 @@ from rich.console import Console
 from . import redact
 from .config import Config
 from .term import safe_markup
+from .ui import UI, TerminalUI
 
 try:
     import fcntl
@@ -23,6 +24,7 @@ except ImportError:  # Windows
     fcntl = None  # type: ignore
 
 console = Console(emoji=False, highlight=False)
+_ui = TerminalUI(lambda: console)
 
 MAX_RECENT = 10
 # Settings changed by a command that belong to the process, not to one folder
@@ -47,7 +49,7 @@ def load_recent() -> List[str]:
     return list(dict.fromkeys(valid))[:MAX_RECENT]
 
 
-def save_recent(folder: Path) -> None:
+def save_recent(folder: Path, ui: Optional[UI] = None) -> None:
     """Move `folder` to the top of the list. Re-reads the file first, as coder
     and agent in other terminals write to it too."""
     paths = [str(folder)] + [p for p in load_recent() if p != str(folder)]
@@ -63,7 +65,7 @@ def save_recent(folder: Path) -> None:
             if os.path.exists(tmp):
                 os.unlink(tmp)
     except (OSError, RuntimeError) as e:
-        console.print(f"[dim]Could not save the recent folders: {safe_markup(str(e))}[/dim]")
+        (ui or _ui).say(f"[dim]Could not save the recent folders: {safe_markup(str(e))}[/dim]")
 
 
 def real_folder(path: Path) -> Path:
@@ -92,22 +94,24 @@ def _spellings(arg: str) -> List[str]:
     return list(dict.fromkeys([arg] + (words if len(words) == 1 else [])))
 
 
-def _warn_parent_rules(folder: Path) -> None:
+def _warn_parent_rules(folder: Path, ui: UI) -> None:
     """Masking rules are read from the active folder only, so say when a parent has some."""
     for parent in folder.parents:
         for name in (".agentignore", ".agent/redact.json", ".agent/redact-names.txt"):
             rules = parent / name
             if os.path.isfile(rules):
-                console.print(f"[yellow]{safe_markup(str(rules))} does not apply in "
-                              f"{safe_markup(folder.name)}: rules are read from the active "
-                              "folder only.[/yellow]", soft_wrap=True)
+                ui.say(f"[yellow]{safe_markup(str(rules))} does not apply in "
+                       f"{safe_markup(folder.name)}: rules are read from the active "
+                       "folder only.[/yellow]", soft_wrap=True)
 
 
 class Folders(Generic[S]):
     """The sessions of one REPL and which of them is active."""
 
-    def __init__(self, base: Config, first: S, create: Callable[[Config], S]):
+    def __init__(self, base: Config, first: S, create: Callable[[Config], S],
+                 ui: Optional[UI] = None):
         """`base` is the startup config, untouched by any session."""
+        self.ui = ui or _ui
         self._base = base
         self._create = create
         self.root = real_folder(base.workdir)
@@ -116,7 +120,7 @@ class Folders(Generic[S]):
         self._unchecked: Dict[Path, List[str]] = {}  # strict-masking queue of inactive folders
         self._listed: List[str] = []  # what the numbers on screen refer to
         if os.path.isdir(self.root):
-            save_recent(self.root)
+            save_recent(self.root, self.ui)
 
     @property
     def label(self) -> str:
@@ -134,8 +138,8 @@ class Folders(Generic[S]):
     def is_missing(self) -> bool:
         if os.path.isdir(self.active.cfg.workdir):
             return False
-        console.print(f"[yellow]{safe_markup(str(self.root))} no longer exists. "
-                      "Use /cd to switch folder.[/yellow]", soft_wrap=True)
+        self.ui.say(f"[yellow]{safe_markup(str(self.root))} no longer exists. "
+                    "Use /cd to switch folder.[/yellow]", soft_wrap=True)
         return True
 
     def cd(self, arg: str) -> Optional[S]:
@@ -148,12 +152,12 @@ class Folders(Generic[S]):
         if found is None:
             return None
         if not os.access(found, os.R_OK | os.X_OK):
-            console.print(f"[red]Cannot open {safe_markup(found)}: permission denied.[/red]",
-                          soft_wrap=True)
+            self.ui.say(f"[red]Cannot open {safe_markup(found)}: permission denied.[/red]",
+                        soft_wrap=True)
             return None
         root = real_folder(Path(found))
         if root == self.root:
-            console.print(f"[dim]Already in {safe_markup(str(root))}[/dim]", soft_wrap=True)
+            self.ui.say(f"[dim]Already in {safe_markup(str(root))}[/dim]", soft_wrap=True)
             return None
 
         session = self._sessions.get(root)
@@ -165,8 +169,8 @@ class Folders(Generic[S]):
             try:
                 session = self._create(cfg)
             except OSError as e:
-                console.print(f"[red]Cannot open {safe_markup(str(root))}: "
-                              f"{safe_markup(str(e))}[/red]", soft_wrap=True)
+                self.ui.say(f"[red]Cannot open {safe_markup(str(root))}: "
+                            f"{safe_markup(str(e))}[/red]", soft_wrap=True)
                 return None
         else:
             for name, value in shared.items():
@@ -175,11 +179,11 @@ class Folders(Generic[S]):
         # All that can be interrupted comes first, so Ctrl-C can't leave a half switch
         if is_new:
             redact.startup_notice(session.cfg)
-            _warn_parent_rules(root)
+            _warn_parent_rules(root, self.ui)
         state = "new session" if is_new else "session resumed"
-        save_recent(root)
-        console.print(f"[green]Folder: {safe_markup(str(root))}[/green] [dim]({state})[/dim]",
-                      soft_wrap=True)
+        save_recent(root, self.ui)
+        self.ui.say(f"[green]Folder: {safe_markup(str(root))}[/green] [dim]({state})[/dim]",
+                    soft_wrap=True)
         self._unchecked[self.root] = redact.swap_pending(self._unchecked.pop(root, []))
         self._sessions[root] = session
         self.root, self.active = root, session
@@ -187,17 +191,17 @@ class Folders(Generic[S]):
 
     def _show_recent(self) -> None:
         gone = "" if os.path.isdir(self.root) else " [yellow](missing)[/yellow]"
-        console.print(f"Current: {safe_markup(str(self.root))}{gone}", soft_wrap=True)
+        self.ui.say(f"Current: {safe_markup(str(self.root))}{gone}", soft_wrap=True)
         self._listed = load_recent()
         if not self._listed:
-            console.print("[dim]No recent folders. Use /cd <path>.[/dim]")
+            self.ui.say("[dim]No recent folders. Use /cd <path>.[/dim]")
             return
         for number, path in enumerate(self._listed, 1):
             marker = "*" if path == str(self.root) else " "
             note = "" if os.path.isdir(path) else " [yellow](missing)[/yellow]"
-            console.print(f"{marker}{number:>3}. {safe_markup(Path(path).name or path)}  "
-                          f"[dim]{safe_markup(path)}[/dim]{note}", soft_wrap=True)
-        console.print("[dim]Switch with /cd <number>, /cd <name> or /cd <path>.[/dim]")
+            self.ui.say(f"{marker}{number:>3}. {safe_markup(Path(path).name or path)}  "
+                        f"[dim]{safe_markup(path)}[/dim]{note}", soft_wrap=True)
+        self.ui.say("[dim]Switch with /cd <number>, /cd <name> or /cd <path>.[/dim]")
 
     def _find(self, arg: str) -> Optional[str]:
         """A number from the list, else a path from the active folder, else a folder name."""
@@ -208,7 +212,7 @@ class Folders(Generic[S]):
             path = by_number[arg]
             if os.path.isdir(path):
                 return path
-            console.print(f"[red]{safe_markup(path)} no longer exists.[/red]", soft_wrap=True)
+            self.ui.say(f"[red]{safe_markup(path)} no longer exists.[/red]", soft_wrap=True)
             return None
 
         spellings = _spellings(arg)
@@ -225,10 +229,10 @@ class Folders(Generic[S]):
         if len(matches) == 1:
             return matches[0]
         if matches:
-            console.print(f"[yellow]Several folders are named {safe_markup(arg)}. Use the path:[/yellow]")
+            self.ui.say(f"[yellow]Several folders are named {safe_markup(arg)}. Use the path:[/yellow]")
             for path in matches:
-                console.print(f"  {safe_markup(path)}", soft_wrap=True)
+                self.ui.say(f"  {safe_markup(path)}", soft_wrap=True)
         else:
-            console.print(f"[red]No folder {safe_markup(arg)}.[/red] "
-                          "[dim]/cd lists recent folders.[/dim]", soft_wrap=True)
+            self.ui.say(f"[red]No folder {safe_markup(arg)}.[/red] "
+                        "[dim]/cd lists recent folders.[/dim]", soft_wrap=True)
         return None

@@ -53,6 +53,8 @@ def _log_request(cfg: Config, req: "urllib.request.Request") -> None:
 
 # on_progress(phase, chars) is called while streaming; phase is "thinking" or "writing"
 ProgressFn = Optional[Callable[[str, int], None]]
+# on_delta(text) gets each piece of the answer (not the thinking) as it arrives
+DeltaFn = Optional[Callable[[str], None]]
 
 
 class LLMError(Exception):
@@ -172,22 +174,27 @@ def chat(
     temperature: Optional[float] = None,
     tool_format: str = "",
     tools: Optional[list] = None,
+    on_delta: DeltaFn = None,
 ) -> Reply:
     """POST to {base_url}/chat/completions and return the reply, retrying on gateway errors.
 
     tool_format: pass it only if the reply will be parsed for tool calls.
-    tools: OpenAI-style tool definitions, sent for native function calling."""
+    tools: OpenAI-style tool definitions, sent for native function calling.
+    on_delta: gets the answer text piece by piece as it streams (the whole of it
+    at once when the server doesn't stream). A retry starts the answer again."""
     messages, counts = _masked(cfg, messages)
     attempts = cfg.retries + 1
     for attempt in range(1, attempts + 1):
         try:
             try:
-                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools)
+                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools,
+                                   on_delta)
             except LLMError as e:
                 if not _rejects_usage(cfg, e):
                     raise
                 cfg.usage = False  # this server won't take it: stop asking
-                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools)
+                reply = _chat_once(cfg, messages, stop, on_progress, temperature, tool_format, tools,
+                                   on_delta)
             redact.report_counts(counts)
             return reply
         except _Retryable as e:
@@ -220,7 +227,7 @@ def _masked(cfg: Config, messages: list):
 
 def _chat_once(cfg: Config, messages: list, stop, on_progress: ProgressFn,
                temperature: Optional[float] = None, tool_format: str = "",
-               tools: Optional[list] = None) -> Reply:
+               tools: Optional[list] = None, on_delta: DeltaFn = None) -> Reply:
     url = cfg.base_url.rstrip("/") + "/chat/completions"
     payload = build_payload(cfg, messages, stop=stop, temperature=temperature, tools=tools)
 
@@ -234,9 +241,12 @@ def _chat_once(cfg: Config, messages: list, stop, on_progress: ProgressFn,
         with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
             if cfg.stream and "text/event-stream" in ctype:
-                return _read_stream(cfg, resp, on_progress, tool_format)
+                return _read_stream(cfg, resp, on_progress, tool_format, on_delta)
             # Server ignored stream=true (or streaming is off): plain JSON.
-            return _parse_full(cfg, json.loads(resp.read().decode()), tool_format)
+            reply = _parse_full(cfg, json.loads(resp.read().decode()), tool_format)
+            if on_delta and reply.content:
+                on_delta(reply.content)
+            return reply
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")[:300].strip()
         msg = f"HTTP {e.code} from {url}: {body}"
@@ -325,7 +335,8 @@ def iter_stream_events(cfg: Config, resp):
     yield from flush()
 
 
-def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = "") -> Reply:
+def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = "",
+                 on_delta: DeltaFn = None) -> Reply:
     """Accumulate the shared stream events into a finished Reply."""
     content, reasoning, finish = [], [], ""
     n_content = n_reasoning = 0
@@ -349,6 +360,8 @@ def _read_stream(cfg: Config, resp, on_progress: ProgressFn, tool_format: str = 
         elif kind == "content":
             content.append(value)
             n_content += len(value)
+            if on_delta:
+                on_delta(value)
             if on_progress:
                 on_progress("writing", n_content)
         elif kind == "thinking":
@@ -438,28 +451,31 @@ def list_models(cfg: Config) -> list:
     return [m["id"] for m in data.get("data", [])]
 
 
-def switch_model(cfg: Config, name: str, console) -> None:
+def switch_model(cfg: Config, name: str, ui) -> None:
     """Handle the /model command for both the agent and coder REPLs.
 
     With no name, show the current model and the server's available ones.
     With a name, point cfg.model at it; every later request reads cfg.model,
     so the switch takes effect on the next message with no history reset.
+    `ui` is a UI (or a rich Console).
     """
+    from .ui import as_ui
+    ui = as_ui(ui)
     name = name.strip()
     if not name:
-        console.print(f"[dim]Current model: {cfg.model}[/dim]")
+        ui.say(f"[dim]Current model: {cfg.model}[/dim]")
         try:
             models = list_models(cfg)
         except Exception as e:
-            console.print(f"[yellow]Could not list models from {cfg.base_url}: {e}[/yellow]")
-            console.print("[dim]Usage: /model <name>[/dim]")
+            ui.say(f"[yellow]Could not list models from {cfg.base_url}: {e}[/yellow]")
+            ui.say("[dim]Usage: /model <name>[/dim]")
             return
         if models:
-            console.print("[dim]Available:[/dim]")
+            ui.say("[dim]Available:[/dim]")
             for m in models:
                 marker = " [green]*[/green]" if m == cfg.model else ""
-                console.print(f"  {m}{marker}")
-        console.print("[dim]Switch with: /model <name>[/dim]")
+                ui.say(f"  {m}{marker}")
+        ui.say("[dim]Switch with: /model <name>[/dim]")
         return
 
     # Warn if the name isn't one the server advertises, but still allow it:
@@ -469,7 +485,7 @@ def switch_model(cfg: Config, name: str, console) -> None:
     except Exception:
         models = []
     if models and name not in models:
-        console.print(f"[yellow]'{name}' is not in the server's model list; "
-                      "switching anyway.[/yellow]")
+        ui.say(f"[yellow]'{name}' is not in the server's model list; "
+               "switching anyway.[/yellow]")
     cfg.model = name
-    console.print(f"[green]Model: {cfg.model}[/green]")
+    ui.say(f"[green]Model: {cfg.model}[/green]")

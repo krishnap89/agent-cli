@@ -86,12 +86,12 @@ def ext_lint_cmd(ext: str) -> Optional[str]:
     return os.environ.get(key, "") or None
 
 
-def custom_lint(root: Path, files: List[str], cmd: str, timeout: int = 60) -> Optional[str]:
+def custom_lint(root: Path, files: List[str], cmd: str, timeout: int = 60, ui=None) -> Optional[str]:
     """Run a custom lint command. Returns error output on failure, None on success."""
     quoted = " ".join(shlex.quote(f) for f in files)
     full_cmd = cmd.replace("{files}", quoted)
     try:
-        with running(full_cmd):
+        with running(full_cmd, ui):
             r = subprocess.run(
                 full_cmd, shell=True, cwd=root,
                 capture_output=True, text=True, timeout=timeout,
@@ -103,10 +103,10 @@ def custom_lint(root: Path, files: List[str], cmd: str, timeout: int = 60) -> Op
     return None
 
 
-def run_tests(root: Path, cmd: str, timeout: int = 600) -> Tuple[bool, str]:
+def run_tests(root: Path, cmd: str, timeout: int = 600, ui=None) -> Tuple[bool, str]:
     """Run the test command. Returns (passed, output)."""
     try:
-        with running(cmd):
+        with running(cmd, ui):
             r = subprocess.run(
                 cmd, shell=True, cwd=root,
                 capture_output=True, text=True, timeout=timeout,

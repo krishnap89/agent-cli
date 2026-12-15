@@ -48,6 +48,7 @@ from . import redact, textfile
 from .repomap import RepoMap
 from .risk import CheckFacts, callers_not_updated, model_risk_line, risk_note, strip_risk_line
 from .style import with_style
+from .ui import UI, TerminalUI
 from .usage import TurnUsage
 from .testgen import (
     resolve_target, detect_test_setup, classify_class, check_required_libs,
@@ -60,6 +61,7 @@ from .testgen import (
 from .version import VERSION_OPTION
 
 console = Console()
+_ui = TerminalUI(lambda: console, lambda: Confirm)  # this module's console, as before
 
 # ---- Prompts -------------------------------------------------------------------------
 
@@ -236,8 +238,15 @@ def cannot_edit(rel: str, why: str) -> str:
 
 
 class Coder:
-    def __init__(self, cfg: Config, mode: str = "code"):
+    ui: UI = _ui
+    _ui_given: Optional[UI] = None
+
+    def __init__(self, cfg: Config, mode: str = "code", ui: Optional[UI] = None):
         self.cfg = cfg
+        self.ui = ui or _ui
+        # What helpers get: None lets each keep its own console (e.g. show()'s,
+        # which leaves :codes: alone), a given UI gets everything.
+        self._ui_given = ui
         self.root = cfg.workdir.resolve()
         self.mode = mode
         self.editable: Dict[str, None] = {}   # ordered sets of repo-relative paths
@@ -284,7 +293,7 @@ class Coder:
             matches = [m for m in matches if Path(m).is_file()]
             if not matches:
                 if not read_only and not any(c in pat for c in "*?["):
-                    if Confirm.ask(f"{pat} doesn't exist. Create it?", default=False):
+                    if self.ui.confirm(f"{pat} doesn't exist. Create it?", default=False):
                         p = self.root / pat
                         p.parent.mkdir(parents=True, exist_ok=True)
                         p.touch()
@@ -292,34 +301,34 @@ class Coder:
                 if not matches:
                     similar = [f for f in self.all_files() if Path(pat).name.lower() in f.lower()][:5]
                     hint = f" Did you mean: {', '.join(similar)}" if similar else ""
-                    console.print(f"[red]No file matches {pat}.{hint}[/red]")
+                    self.ui.say(f"[red]No file matches {pat}.{hint}[/red]")
                     continue
             for m in matches:
                 try:
                     rel = self._rel(m)
                 except ValueError as e:
-                    console.print(f"[red]{e}[/red]")
+                    self.ui.say(f"[red]{e}[/red]")
                     continue
                 refused = redact.check_file(self.root, rel)
                 if refused:
-                    console.print(f"[red]{refused}[/red]")
+                    self.ui.say(f"[red]{refused}[/red]")
                     continue
                 why = None if read_only else textfile.problem(self.root / rel)
                 if why:
-                    console.print(f"[red]{safe_markup(cannot_edit(rel, why))}[/red] "
-                                  "[dim]Use /read to add it read-only.[/dim]")
+                    self.ui.say(f"[red]{safe_markup(cannot_edit(rel, why))}[/red] "
+                                "[dim]Use /read to add it read-only.[/dim]")
                     continue
                 self.editable.pop(rel, None)
                 self.read_only.pop(rel, None)
                 target[rel] = None
                 kind = "read-only" if read_only else "editable"
-                console.print(f"[dim]Added {rel} ({kind})[/dim]")
+                self.ui.say(f"[dim]Added {rel} ({kind})[/dim]")
 
     def drop(self, patterns: List[str]) -> None:
         if not patterns:
             self.editable.clear()
             self.read_only.clear()
-            console.print("[dim]Dropped all files.[/dim]")
+            self.ui.say("[dim]Dropped all files.[/dim]")
             return
         for pat in patterns:
             gone = [f for f in list(self.editable) + list(self.read_only)
@@ -327,17 +336,17 @@ class Coder:
             for f in gone:
                 self.editable.pop(f, None)
                 self.read_only.pop(f, None)
-                console.print(f"[dim]Dropped {f}[/dim]")
+                self.ui.say(f"[dim]Dropped {f}[/dim]")
             if not gone:
-                console.print(f"[yellow]{pat} is not in the chat.[/yellow]")
+                self.ui.say(f"[yellow]{pat} is not in the chat.[/yellow]")
 
     def list_files(self) -> None:
         if not self.editable and not self.read_only:
-            console.print("[dim]No files in the chat. Use /add <file>.[/dim]")
+            self.ui.say("[dim]No files in the chat. Use /add <file>.[/dim]")
         for f in self.editable:
-            console.print(f"  {f}")
+            self.ui.say(f"  {f}")
         for f in self.read_only:
-            console.print(f"  {f} [dim](read-only)[/dim]")
+            self.ui.say(f"  {f} [dim](read-only)[/dim]")
 
     def _file_block(self, rel: str) -> str:
         refused = redact.check_file(self.root, rel)
@@ -381,7 +390,7 @@ class Coder:
                 {"role": "assistant", "content": f"Ok, I'll follow the {skill.name} skill instructions."},
             ]
             if self._pinned_skill is None:
-                console.print(f"[dim]Skill: {skill.name}[/dim]")
+                self.ui.say(f"[dim]Skill: {skill.name}[/dim]")
         if self.repo_map is not None:
             self.repo_map.build()
             in_chat = set(self.editable) | set(self.read_only)
@@ -421,14 +430,14 @@ class Coder:
         while history and fixed + sum(len(m["content"]) for m in history) > self.cfg.context_chars:
             history.pop(0)
         if len(history) < len(self.history) and not getattr(self, "_warned_trim", False):
-            console.print("[dim](older chat history left out to fit the context budget)[/dim]")
+            self.ui.say("[dim](older chat history left out to fit the context budget)[/dim]")
             self._warned_trim = True
         if history and history[0]["role"] == "assistant":
             history.pop(0)
         if fixed > self.cfg.context_chars:  # never true when unlimited
-            console.print(f"[yellow]Files in the chat are about {fixed // 4} tokens, over the "
-                          f"budget of ~{self.cfg.context_chars // 4}. /drop some files or use "
-                          "/read for reference-only ones.[/yellow]")
+            self.ui.say(f"[yellow]Files in the chat are about {fixed // 4} tokens, over the "
+                        f"budget of ~{self.cfg.context_chars // 4}. /drop some files or use "
+                        "/read for reference-only ones.[/yellow]")
         return [{"role": "system", "content": system}] + context + history
 
     def token_report(self) -> None:
@@ -449,25 +458,26 @@ class Coder:
         parts.append(("chat history", sum(len(m["content"]) for m in self.history)))
         total = sum(n for _, n in parts)
         for name, n in parts:
-            console.print(f"  ~{n // 4:>6} tokens  {name}")
+            self.ui.say(f"  ~{n // 4:>6} tokens  {name}")
         budget = "no limit" if self.cfg.context_chars >= UNLIMITED_CHARS else f"~{self.cfg.context_chars // 4}"
-        console.print(f"  ~{total // 4:>6} tokens  TOTAL (budget {budget})")
+        self.ui.say(f"  ~{total // 4:>6} tokens  TOTAL (budget {budget})")
 
     # ---- talking to the model ---------------------------------------------------------
 
     def _call_model(self, messages: List[dict]) -> Optional[str]:
         try:
-            with console.status("[dim]waiting for model...[/dim]") as status:
+            with self.ui.status("[dim]waiting for model...[/dim]") as status:
                 def progress(phase, chars):
                     status.update(f"[dim]{phase}... ({chars} chars)[/dim]")
 
                 def retry(err, attempt, wait):
-                    console.print(f"[yellow]{err.splitlines()[0][:150]}[/yellow]")
-                    console.print(f"[dim]Retrying in {wait:.0f}s (attempt {attempt + 1})...[/dim]")
+                    self.ui.say(f"[yellow]{err.splitlines()[0][:150]}[/yellow]")
+                    self.ui.say(f"[dim]Retrying in {wait:.0f}s (attempt {attempt + 1})...[/dim]")
 
-                reply = chat(self.cfg, messages, on_progress=progress, on_retry=retry)
+                reply = chat(self.cfg, messages, on_progress=progress, on_retry=retry,
+                             on_delta=self.ui.stream)
         except LLMError as e:
-            console.print(f"[red]{e}[/red]")
+            self.ui.say(f"[red]{e}[/red]")
             return None
         if self._turn_usage is not None:
             self._turn_usage.add(reply)  # _send prints the turn's total
@@ -475,7 +485,7 @@ class Coder:
             self._print_usage(TurnUsage.of(reply))
         text = THINK_RE.sub("", reply.content).strip()
         if reply.finish_reason == "length":
-            console.print("[yellow](reply was cut off: raise AGENT_MAX_TOKENS)[/yellow]")
+            self.ui.say("[yellow](reply was cut off: raise AGENT_MAX_TOKENS)[/yellow]")
         return text
 
     def send(self, user_text: str, mode: Optional[str] = None, _resend: bool = False) -> None:
@@ -496,7 +506,7 @@ class Coder:
     def _print_usage(self, usage: "TurnUsage") -> None:
         line = usage.line() if self.cfg.usage else None
         if line:
-            console.print(f"[dim]{line}[/dim]", highlight=False)
+            self.ui.say(f"[dim]{line}[/dim]", highlight=False)
 
     def _send(self, user_text: str, resend: bool) -> None:
         self._model_risks: List[str] = []
@@ -508,7 +518,7 @@ class Coder:
                 self.history.pop()  # failed request: forget it
                 return
             if not text:
-                console.print("[yellow]The model returned an empty reply.[/yellow]")
+                self.ui.say("[yellow]The model returned an empty reply.[/yellow]")
                 self.history.pop()
                 return
             self.history.append({"role": "assistant", "content": text})
@@ -529,9 +539,9 @@ class Coder:
                 self.history.append({"role": "assistant", "content": "Ok, those files are unchanged."})
                 break
             if attempt == self.cfg.max_reflections:
-                console.print("[red]Some edits still failed; giving up on them.[/red]")
+                self.ui.say("[red]Some edits still failed; giving up on them.[/red]")
                 break
-            console.print(f"[yellow]{len(errors)} edit(s) failed, asking the model to fix them...[/yellow]")
+            self.ui.say(f"[yellow]{len(errors)} edit(s) failed, asking the model to fix them...[/yellow]")
             feedback = "\n\n".join(errors)
             feedback += ("\n\nFix the failed SEARCH/REPLACE blocks above. Only resend the blocks "
                          "that failed; the others were already applied. Copy the SEARCH lines "
@@ -561,7 +571,7 @@ class Coder:
             note = risk_note(self.last_checks, callers_not_updated(self.root, changed), model_line)
         except Exception as e:
             note = f"Risk: (note unavailable: {e})"
-        console.print(f"[dim]{escape(note)}[/dim]", highlight=False)
+        self.ui.say(f"[dim]{escape(note)}[/dim]", highlight=False)
 
     def _single_file(self) -> Optional[str]:
         return next(iter(self.editable)) if len(self.editable) == 1 else None
@@ -599,14 +609,14 @@ class Coder:
                 continue
             if rel not in self.editable:
                 if path.exists():
-                    if self.cfg.auto_approve or Confirm.ask(
+                    if self.cfg.auto_approve or self.ui.confirm(
                             f"The model wants to edit {rel}, which isn't in the chat. Allow?", default=True):
                         self.add([rel])
                     else:
                         errors.append(f"Edit for {rel} rejected: the user did not add it to the chat.")
                         continue
                 elif not b.search.strip():
-                    if not (self.cfg.auto_approve or Confirm.ask(f"Create new file {rel}?", default=True)):
+                    if not (self.cfg.auto_approve or self.ui.confirm(f"Create new file {rel}?", default=True)):
                         errors.append(f"Creating {rel} was rejected by the user.")
                         continue
                 else:
@@ -633,7 +643,7 @@ class Coder:
 
     def _refuse(self, rel: str, why: str) -> Refusal:
         message = cannot_edit(rel, why)
-        console.print(f"[red]{safe_markup(message)}[/red]")
+        self.ui.say(f"[red]{safe_markup(message)}[/red]")
         return Refusal(message)
 
     def _display(self, text: str) -> None:
@@ -658,7 +668,7 @@ class Coder:
                     if UPDATED_RE.match(lines[i]):
                         break
                     i += 1
-                console.print(Syntax("\n".join(block), "diff", theme="ansi_dark", word_wrap=True))
+                self.ui.say(Syntax("\n".join(block), "diff", theme="ansi_dark", word_wrap=True))
             else:
                 out.append(prose[i])
             i += 1
@@ -669,7 +679,7 @@ class Coder:
         text = "\n".join(lines)
         text = re.sub(r"(?m)^\s*(```|~~~)[\w+-]*\s*$\n?", "", text)  # fences around blocks
         if text.strip():
-            show(text.strip(), math=False)
+            show(text.strip(), math=False, ui=self._ui_given)
 
     def _offer_mentioned_files(self, reply: str, user_text: str, applied: bool) -> None:
         """If the model names repo files that aren't in the chat, offer to add them."""
@@ -686,11 +696,11 @@ class Coder:
                 found.append(cand)
         if not found:
             return
-        console.print(f"[cyan]The model mentioned: {', '.join(found[:6])}[/cyan]")
-        if Confirm.ask("Add these files to the chat?", default=True):
+        self.ui.say(f"[cyan]The model mentioned: {', '.join(found[:6])}[/cyan]")
+        if self.ui.confirm("Add these files to the chat?", default=True):
             self.add(found[:6])
             if (not applied and any(f in self.editable for f in found[:6])
-                    and Confirm.ask("Re-send your request with these files?", default=True)):
+                    and self.ui.confirm("Re-send your request with these files?", default=True)):
                 self.history = self.history[:-2] if len(self.history) >= 2 else []
                 self.send(user_text, _resend=True)
 
@@ -700,7 +710,7 @@ class Coder:
         """After edits are applied, run lint and optionally tests, feeding errors back."""
         self.last_checks = CheckFacts()
         if self.mode != "code" or not self.cfg.lint_enabled:
-            console.print(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
+            self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
             return
 
         changed_files = list(changed.keys())
@@ -719,65 +729,66 @@ class Coder:
             if lint_errors:
                 err_text = "\n".join(lint_errors)
                 if fix_attempt < self.cfg.max_fix_attempts:
-                    console.print(f"[yellow]Lint errors:[/yellow]\n{err_text}")
-                    console.print(f"[dim]Asking the model to fix it (attempt {fix_attempt + 1} "
-                                  f"of {self.cfg.max_fix_attempts})...[/dim]")
+                    self.ui.say(f"[yellow]Lint errors:[/yellow]\n{err_text}")
+                    self.ui.say(f"[dim]Asking the model to fix it (attempt {fix_attempt + 1} "
+                                f"of {self.cfg.max_fix_attempts})...[/dim]")
                     if not self._fix_with_model(err_text, "lint", changed, user_text):
                         return
                     continue
                 else:
-                    console.print(f"[red]Lint errors remain after {self.cfg.max_fix_attempts} "
-                                  f"fix attempts:[/red]\n{err_text}")
-                    console.print(f"[green]Applied edits to {', '.join(changed)}[/green] "
-                                  f"[dim](/undo to revert)[/dim]")
+                    self.ui.say(f"[red]Lint errors remain after {self.cfg.max_fix_attempts} "
+                                f"fix attempts:[/red]\n{err_text}")
+                    self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] "
+                                f"[dim](/undo to revert)[/dim]")
                     return
 
-            console.print("[dim]Lint: passed[/dim]")
+            self.ui.say("[dim]Lint: passed[/dim]")
 
             # --- compile check (Gradle) ---
             compile_err = self._run_compile_check(changed_files, set(changed.keys()))
             if compile_err:
                 if fix_attempt < self.cfg.max_fix_attempts:
-                    console.print(f"[dim]Asking the model to fix it (attempt {fix_attempt + 1} "
-                                  f"of {self.cfg.max_fix_attempts})...[/dim]")
+                    self.ui.say(f"[dim]Asking the model to fix it (attempt {fix_attempt + 1} "
+                                f"of {self.cfg.max_fix_attempts})...[/dim]")
                     if not self._fix_with_model(compile_err, "the compile check", changed, user_text):
                         return
                     continue
                 else:
-                    console.print(f"[red]Compile errors remain after {self.cfg.max_fix_attempts} "
-                                  f"fix attempts.[/red]")
-                    console.print(f"[green]Applied edits to {', '.join(changed)}[/green] "
-                                  f"[dim](/undo to revert)[/dim]")
+                    self.ui.say(f"[red]Compile errors remain after {self.cfg.max_fix_attempts} "
+                                f"fix attempts.[/red]")
+                    self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] "
+                                f"[dim](/undo to revert)[/dim]")
                     return
 
             # --- tests ---
             if not self.cfg.auto_test or not self.cfg.test_cmd:
-                console.print(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
+                self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
                 return
 
-            passed, output = run_tests(self.root, self.cfg.test_cmd, self.cfg.test_timeout)
+            passed, output = run_tests(self.root, self.cfg.test_cmd, self.cfg.test_timeout,
+                                       ui=self._ui_given)
             self.last_checks.tests = passed
             if passed:
-                console.print(f"[dim]Tests: {self.cfg.test_cmd} ... passed[/dim]")
-                console.print(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
+                self.ui.say(f"[dim]Tests: {self.cfg.test_cmd} ... passed[/dim]")
+                self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
                 return
 
             truncated = truncate_output(output, self.cfg.check_output_chars)
             if fix_attempt < self.cfg.max_fix_attempts:
-                console.print(f"[yellow]Tests failed:[/yellow]\n{truncated[-2000:]}")
-                console.print(f"[dim]Asking the model to fix it (attempt {fix_attempt + 1} "
-                              f"of {self.cfg.max_fix_attempts})...[/dim]")
+                self.ui.say(f"[yellow]Tests failed:[/yellow]\n{truncated[-2000:]}")
+                self.ui.say(f"[dim]Asking the model to fix it (attempt {fix_attempt + 1} "
+                            f"of {self.cfg.max_fix_attempts})...[/dim]")
                 if not self._fix_with_model(truncated, "the tests", changed, user_text):
                     return
                 continue
             else:
-                console.print(f"[red]Tests still failing after {self.cfg.max_fix_attempts} "
-                              f"fix attempts.[/red]")
-                console.print(f"[green]Applied edits to {', '.join(changed)}[/green] "
-                              f"[dim](/undo to revert)[/dim]")
+                self.ui.say(f"[red]Tests still failing after {self.cfg.max_fix_attempts} "
+                            f"fix attempts.[/red]")
+                self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] "
+                            f"[dim](/undo to revert)[/dim]")
                 return
 
-        console.print(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
+        self.ui.say(f"[green]Applied edits to {', '.join(changed)}[/green] [dim](/undo to revert)[/dim]")
 
     def _run_compile_check(
         self,
@@ -794,19 +805,19 @@ class Coder:
             return None
 
         task_desc = " ".join(tasks)
-        console.print(f"[dim]Compile: ./gradlew {task_desc}[/dim]")
+        self.ui.say(f"[dim]Compile: ./gradlew {task_desc}[/dim]")
 
         passed, output = run_gradle(
-            self.root, tasks, self.cfg.gradle_args, self.cfg.compile_timeout,
+            self.root, tasks, self.cfg.gradle_args, self.cfg.compile_timeout, ui=self._ui_given,
         )
 
         self.last_checks.compile = passed
         if passed:
-            console.print("[dim]Compile: passed[/dim]")
+            self.ui.say("[dim]Compile: passed[/dim]")
             return None
 
         if is_offline_dependency_error(output):
-            console.print(
+            self.ui.say(
                 "[yellow]Compile failed due to missing dependencies in offline mode.\n"
                 "Run one online build in Android Studio or remove --offline from "
                 "AGENT_GRADLE_ARGS.[/yellow]"
@@ -820,7 +831,7 @@ class Coder:
 
         if all_pre_existing and errors:
             files_str = ", ".join(sorted(set(e["file"] for e in errors if e["file"])))
-            console.print(
+            self.ui.say(
                 f"[yellow]Compile errors in files you didn't change: {files_str}[/yellow]"
             )
             self.last_checks.compile = None  # not verified
@@ -828,13 +839,13 @@ class Coder:
 
         if errors:
             err_text = format_kotlin_errors(errors, self.root)
-            console.print(f"[yellow]Compile errors:[/yellow]\n{err_text}")
+            self.ui.say(f"[yellow]Compile errors:[/yellow]\n{err_text}")
             return err_text
 
         # No e: lines found; send last 60 lines of output
         lines = output.splitlines()
         tail = "\n".join(lines[-60:])
-        console.print(f"[yellow]Compile failed:[/yellow]\n{tail[-2000:]}")
+        self.ui.say(f"[yellow]Compile failed:[/yellow]\n{tail[-2000:]}")
         return tail
 
     def _fix_with_model(self, error_text: str, what: str,
@@ -856,7 +867,7 @@ class Coder:
         if blocks or problems:
             errors = self._apply(blocks, changed) + problems
             if errors:
-                console.print(f"[yellow]{len(errors)} edit(s) failed during fix attempt.[/yellow]")
+                self.ui.say(f"[yellow]{len(errors)} edit(s) failed during fix attempt.[/yellow]")
         return True
 
     def run_lint(self, files: Optional[List[str]] = None) -> List[str]:
@@ -884,12 +895,12 @@ class Coder:
         for ext, ext_files in by_ext.items():
             cmd = ext_lint_cmd(ext)
             if cmd:
-                err = custom_lint(self.root, ext_files, cmd)
+                err = custom_lint(self.root, ext_files, cmd, ui=self._ui_given)
                 if err:
                     errors.append(err)
 
         if self.cfg.lint_cmd and global_lint_files:
-            custom_err = custom_lint(self.root, global_lint_files, self.cfg.lint_cmd)
+            custom_err = custom_lint(self.root, global_lint_files, self.cfg.lint_cmd, ui=self._ui_given)
             if custom_err:
                 errors.append(custom_err)
 
@@ -899,7 +910,8 @@ class Coder:
         """Run test command. Returns error output or None on success."""
         if not self.cfg.test_cmd:
             return None
-        passed, output = run_tests(self.root, self.cfg.test_cmd, self.cfg.test_timeout)
+        passed, output = run_tests(self.root, self.cfg.test_cmd, self.cfg.test_timeout,
+                                   ui=self._ui_given)
         return None if passed else output
 
     # ---- review --------------------------------------------------------------------------
@@ -909,7 +921,7 @@ class Coder:
         try:
             material, files, desc = collect_material(self.root, target)
         except ValueError as e:
-            console.print(f"[yellow]{e}[/yellow]")
+            self.ui.say(f"[yellow]{e}[/yellow]")
             return
 
         budget = self.cfg.context_chars
@@ -917,7 +929,7 @@ class Coder:
         split = needs_split(material, budget)
         split_label = ", split per commit" if is_commits and split else (", split per file" if split else "")
         mat_size = len(material)
-        console.print(f"[dim]Reviewing {desc}: {mat_size:,} chars{split_label}[/dim]")
+        self.ui.say(f"[dim]Reviewing {desc}: {mat_size:,} chars{split_label}[/dim]")
 
         if is_commits and split:
             review_text = self._review_split_commits(material, desc)
@@ -929,7 +941,7 @@ class Coder:
         if review_text is None:
             return
 
-        show(review_text)
+        show(review_text, ui=self._ui_given)
 
         self.history.append({"role": "user", "content": f"Review of {desc}"})
         self.history.append({"role": "assistant", "content": review_text})
@@ -938,22 +950,22 @@ class Coder:
         not_in_chat = [f for f in files
                        if f not in self.editable and f not in self.read_only]
         if not_in_chat:
-            console.print(f"\n[cyan]Reviewed files not in chat: {', '.join(not_in_chat[:10])}[/cyan]")
-            if Confirm.ask("Add them so you can ask for fixes?", default=True):
+            self.ui.say(f"\n[cyan]Reviewed files not in chat: {', '.join(not_in_chat[:10])}[/cyan]")
+            if self.ui.confirm("Add them so you can ask for fixes?", default=True):
                 self.add(not_in_chat[:10])
 
     def _offer_test_gen(self, flags: List[Tuple[str, int]]) -> None:
         """Flag new branching logic that came without a test change; offer /test-gen."""
         if not flags:
             return
-        console.print(f"\n[yellow]{branching_note(flags)}[/yellow]")
+        self.ui.say(f"\n[yellow]{branching_note(flags)}[/yellow]")
         classes = [Path(f).stem for f, _ in flags if f.endswith(".kt")]
         if not classes or self.android_info is None:
-            console.print("[dim]Consider adding tests for the new branches.[/dim]")
+            self.ui.say("[dim]Consider adding tests for the new branches.[/dim]")
             return
         if self.cfg.auto_approve:
-            console.print(f"[dim]Generate tests with: /test-gen {classes[0]}[/dim]")
-        elif Confirm.ask(f"Generate tests now with /test-gen {classes[0]}?", default=False):
+            self.ui.say(f"[dim]Generate tests with: /test-gen {classes[0]}[/dim]")
+        elif self.ui.confirm(f"Generate tests now with /test-gen {classes[0]}?", default=False):
             self.test_gen(classes[0])
 
     def _review_single(self, material: str, desc: str) -> Optional[str]:
@@ -970,7 +982,7 @@ class Coder:
         findings = []  # type: List[str]
         branch_note = material_branch_note(material)  # whole diff: tests may be in another chunk
         for i, (fname, chunk) in enumerate(chunks):
-            console.print(f"[dim]  [{i + 1}/{len(chunks)}] {fname}[/dim]")
+            self.ui.say(f"[dim]  [{i + 1}/{len(chunks)}] {fname}[/dim]")
             messages = build_review_messages(chunk, fname, branch_note)
             text = self._call_model(messages)
             if text is None:
@@ -980,7 +992,7 @@ class Coder:
         if len(findings) == 1:
             return findings[0]
 
-        console.print("[dim]  Merging findings...[/dim]")
+        self.ui.say("[dim]  Merging findings...[/dim]")
         merge_msgs = build_merge_messages(findings)
         return self._call_model(merge_msgs)
 
@@ -993,7 +1005,7 @@ class Coder:
         findings = []  # type: List[str]
         branch_note = material_branch_note(material)  # whole diff: tests may be in another chunk
         for i, (header, chunk) in enumerate(chunks):
-            console.print(f"[dim]  [{i + 1}/{len(chunks)}] {header}[/dim]")
+            self.ui.say(f"[dim]  [{i + 1}/{len(chunks)}] {header}[/dim]")
             messages = build_review_messages(chunk, f"commit {header}", branch_note)
             text = self._call_model(messages)
             if text is None:
@@ -1003,7 +1015,7 @@ class Coder:
         if len(findings) == 1:
             return findings[0]
 
-        console.print("[dim]  Merging findings...[/dim]")
+        self.ui.say("[dim]  Merging findings...[/dim]")
         merge_msgs = build_merge_messages(findings)
         return self._call_model(merge_msgs)
 
@@ -1012,7 +1024,7 @@ class Coder:
     def test_gen(self, target: str, method: str = "", auto_accept: bool = False) -> None:
         """Generate unit tests for a Kotlin class."""
         if self.android_info is None:
-            console.print("[yellow]No Android/Gradle project detected.[/yellow]")
+            self.ui.say("[yellow]No Android/Gradle project detected.[/yellow]")
             return
         modules = self.android_info["modules"]
 
@@ -1028,28 +1040,28 @@ class Coder:
                 self.root, target, method, repo_map_files, modules,
             )
         except ValueError as e:
-            console.print(f"[yellow]{e}[/yellow]")
+            self.ui.say(f"[yellow]{e}[/yellow]")
             return
 
         mod_info = modules.get(mod, {})
         mod_path = mod_info.get("path", ".")
-        console.print(f"[dim]Target: {class_name} in {rel} (module {mod})[/dim]")
+        self.ui.say(f"[dim]Target: {class_name} in {rel} (module {mod})[/dim]")
 
         # Step 3: Classify
         kind = classify_class(self.root / rel, class_name)
         if kind == "dao":
-            console.print("[yellow]DAO classes need instrumented or Robolectric tests; "
-                          "out of scope for /test-gen.[/yellow]")
+            self.ui.say("[yellow]DAO classes need instrumented or Robolectric tests; "
+                        "out of scope for /test-gen.[/yellow]")
             return
         if kind == "ui":
-            console.print("[yellow]UI components (Activity, Fragment, Composable) need "
-                          "UI/instrumented tests; out of scope for JVM unit tests.[/yellow]")
+            self.ui.say("[yellow]UI components (Activity, Fragment, Composable) need "
+                        "UI/instrumented tests; out of scope for JVM unit tests.[/yellow]")
             return
-        console.print(f"[dim]Classification: {kind}[/dim]")
+        self.ui.say(f"[dim]Classification: {kind}[/dim]")
 
         # Step 2: Detect test setup
         setup = detect_test_setup(self.root, mod, modules)
-        console.print(f"[dim]Libraries: {', '.join(sorted(setup['libs'])) or '(none)'}[/dim]")
+        self.ui.say(f"[dim]Libraries: {', '.join(sorted(setup['libs'])) or '(none)'}[/dim]")
 
         needs_suspend = has_suspend_funs(self.root / rel) or has_flow_or_viewmodelscope(self.root / rel)
         needs_mock = has_constructor_deps(self.root / rel)
@@ -1057,15 +1069,15 @@ class Coder:
                                        setup["dsl"], setup.get("catalog"))
         if missing:
             for msg in missing:
-                console.print(f"[red]{msg}[/red]")
+                self.ui.say(f"[red]{msg}[/red]")
             if not self.cfg.testgen_allow_gradle_edit:
-                console.print("[dim]Set AGENT_TESTGEN_ALLOW_GRADLE_EDIT=1 to let the model add them.[/dim]")
+                self.ui.say("[dim]Set AGENT_TESTGEN_ALLOW_GRADLE_EDIT=1 to let the model add them.[/dim]")
                 return
 
         # Determine test path
         t_path = test_file_path(self.root, mod_path, rel, class_name)
         existing_test = t_path if (self.root / t_path).is_file() else None
-        console.print(f"[dim]Test file: {t_path}[/dim]")
+        self.ui.say(f"[dim]Test file: {t_path}[/dim]")
         why = textfile.problem(self.root / t_path)
         if why:
             self._refuse(t_path, why)
@@ -1123,16 +1135,16 @@ class Coder:
             {"role": "system", "content": ASK_SYSTEM},
             {"role": "user", "content": ctx + "\n\n" + plan_prompt},
         ]
-        console.print("[dim]Generating test plan...[/dim]")
+        self.ui.say("[dim]Generating test plan...[/dim]")
         plan_text = self._call_model(plan_messages)
         if plan_text is None:
             return
 
-        show(plan_text)
+        show(plan_text, ui=self._ui_given)
 
         if unknown_types:
             names = ", ".join(unknown_types)
-            console.print(
+            self.ui.say(
                 f"[yellow]Could not find source for: {names}.[/yellow] "
                 "The model will have to guess their API. "
                 "[dim]Add a path (e.g. app/src/.../ProductDetail.kt) at the prompt "
@@ -1140,25 +1152,25 @@ class Coder:
             )
 
         if self.cfg.testgen_plan and not auto_accept:
-            console.print(r"[cyan]\[a]ccept, \[c]ancel, add a path, or type changes[/cyan]", highlight=False)
+            self.ui.say(r"[cyan]\[a]ccept, \[c]ancel, add a path, or type changes[/cyan]", highlight=False)
             try:
                 choice = read_message("[dim]plan › [/dim]").strip()
             except (EOFError, KeyboardInterrupt):
                 return
             if choice.lower() in ("c", "cancel"):
-                console.print("[dim]Cancelled.[/dim]")
+                self.ui.say("[dim]Cancelled.[/dim]")
                 return
             # A path to a source file: add it to context, drop it from unknowns,
             # and regenerate the plan so the model plans against the real type.
             refused = redact.check_file(self.root, choice) if choice and \
                 _looks_like_source_path(choice) and (self.root / choice).is_file() else None
             if refused:
-                console.print(f"[red]{refused}[/red]")
+                self.ui.say(f"[red]{refused}[/red]")
                 choice = ""
             if choice and _looks_like_source_path(choice) and (self.root / choice).is_file():
                 extra_sources.append(choice)
                 ctx, unknown_types = build_ctx()
-                console.print(f"[dim]Added {choice} to context. Regenerating plan...[/dim]")
+                self.ui.say(f"[dim]Added {choice} to context. Regenerating plan...[/dim]")
                 plan_messages = [
                     {"role": "system", "content": ASK_SYSTEM},
                     {"role": "user", "content": ctx + "\n\n" + plan_prompt},
@@ -1166,7 +1178,7 @@ class Coder:
                 plan_text = self._call_model(plan_messages)
                 if plan_text is None:
                     return
-                show(plan_text)
+                show(plan_text, ui=self._ui_given)
             elif choice.lower() not in ("a", "accept", ""):
                 # Revision loop
                 revision_msg = [
@@ -1178,7 +1190,7 @@ class Coder:
                 plan_text = self._call_model(revision_msg)
                 if plan_text is None:
                     return
-                show(plan_text)
+                show(plan_text, ui=self._ui_given)
 
         # Step 6: Write tests
         changed = {}  # type: Dict[str, Optional[str]]
@@ -1193,7 +1205,7 @@ class Coder:
         if t_path not in self.editable:
             self.editable[t_path] = None
 
-        console.print("[dim]Writing tests...[/dim]")
+        self.ui.say("[dim]Writing tests...[/dim]")
         self.history.append({"role": "user", "content": f"Generate tests for {class_name}"})
 
         # Build messages with context + write prompt
@@ -1218,8 +1230,8 @@ class Coder:
             # apply_edit overwrites the file wholesale.
             body = extract_code_block(text) or extract_file_after_header(text, t_path)
             if body:
-                console.print("[dim](model skipped the edit format; treating its "
-                              "code as the full test file)[/dim]")
+                self.ui.say("[dim](model skipped the edit format; treating its "
+                            "code as the full test file)[/dim]")
                 full = self.root / t_path
                 current = full.read_text(encoding="utf-8", errors="replace") if full.is_file() else ""
                 blocks = [EditBlock(t_path, current, body + "\n")]
@@ -1238,10 +1250,10 @@ class Coder:
                 filtered_blocks.append(b)
             errors = self._apply(filtered_blocks, changed) + problems
             if errors:
-                console.print(f"[yellow]{len(errors)} edit(s) failed.[/yellow]")
+                self.ui.say(f"[yellow]{len(errors)} edit(s) failed.[/yellow]")
 
         if not changed:
-            console.print("[yellow]No test file was created.[/yellow]")
+            self.ui.say("[yellow]No test file was created.[/yellow]")
             self.history.pop()
             self.history.pop()
             return
@@ -1250,18 +1262,19 @@ class Coder:
         fix_rounds = 0
         compile_task = compile_test_task(mod, modules, self.cfg.android_variant)
         for fix_round in range(self.cfg.testgen_max_fix + 1):
-            console.print(f"[dim]Compile: ./gradlew {compile_task}[/dim]")
+            self.ui.say(f"[dim]Compile: ./gradlew {compile_task}[/dim]")
             passed, output = run_gradle(
                 self.root, [compile_task], self.cfg.gradle_args, self.cfg.compile_timeout,
+                ui=self._ui_given,
             )
             if passed:
-                console.print("[dim]Compile: passed[/dim]")
+                self.ui.say("[dim]Compile: passed[/dim]")
                 break
 
             errors, all_pre = parse_kotlin_errors(output, self.root, set(changed.keys()))
             if all_pre and errors:
                 files_str = ", ".join(sorted(set(e["file"] for e in errors if e["file"])))
-                console.print(f"[yellow]Compile errors in other files: {files_str}[/yellow]")
+                self.ui.say(f"[yellow]Compile errors in other files: {files_str}[/yellow]")
                 break
 
             if errors:
@@ -1269,7 +1282,7 @@ class Coder:
                 test_errors = [e for e in errors if e["file"] == t_path]
                 other_errors = [e for e in errors if e["file"] != t_path]
                 if other_errors and not test_errors:
-                    console.print("[yellow]Compile errors only in files outside the test; stopping.[/yellow]")
+                    self.ui.say("[yellow]Compile errors only in files outside the test; stopping.[/yellow]")
                     break
                 err_text = format_kotlin_errors(test_errors or errors, self.root)
             else:
@@ -1278,11 +1291,11 @@ class Coder:
 
             if fix_round < self.cfg.testgen_max_fix:
                 fix_rounds += 1
-                console.print(f"[dim]Compile error, fix round {fix_rounds}...[/dim]")
+                self.ui.say(f"[dim]Compile error, fix round {fix_rounds}...[/dim]")
                 if not self._fix_with_model(err_text, "compilation", changed, ""):
                     break
             else:
-                console.print(f"[red]Compile errors remain after {self.cfg.testgen_max_fix} fix rounds.[/red]")
+                self.ui.say(f"[red]Compile errors remain after {self.cfg.testgen_max_fix} fix rounds.[/red]")
                 break
         else:
             pass  # compile passed on first try
@@ -1292,13 +1305,14 @@ class Coder:
         test_fqcn = f"{pkg}.{class_name}Test" if pkg else f"{class_name}Test"
         test_task = run_test_task(mod, modules, test_fqcn, self.cfg.android_variant)
         test_args = f'--tests "{test_fqcn}"'
-        console.print(f"[dim]Running: ./gradlew {test_task} {test_args}[/dim]")
+        self.ui.say(f"[dim]Running: ./gradlew {test_task} {test_args}[/dim]")
 
         test_passed, test_output = run_gradle(
             self.root,
             [test_task, "--tests", test_fqcn],
             self.cfg.gradle_args,
             self.cfg.test_timeout,
+            ui=self._ui_given,
         )
 
         # Parse results
@@ -1329,7 +1343,7 @@ class Coder:
                     'add // SUSPECTED BUG: <reason> and @Ignore("Suspected bug: <reason>").'
                 )
                 for remaining_fix in range(max(self.cfg.testgen_max_fix - fix_rounds, 1)):
-                    console.print(f"[dim]Test failures, asking model to fix...[/dim]")
+                    self.ui.say(f"[dim]Test failures, asking model to fix...[/dim]")
                     if not self._fix_with_model(feedback, "tests", changed, ""):
                         break
                     # Re-run tests
@@ -1338,6 +1352,7 @@ class Coder:
                         [test_task, "--tests", test_fqcn],
                         self.cfg.gradle_args,
                         self.cfg.test_timeout,
+                        ui=self._ui_given,
                     )
                     if test_passed:
                         if xml_path and xml_path.is_file():
@@ -1367,7 +1382,7 @@ class Coder:
         # Step 9: Report
         report = format_report(t_path, total_tests, passed_count, ignored_count,
                                 suspected_bugs, fix_rounds)
-        console.print(f"\n[green]{report}[/green]")
+        self.ui.say(f"\n[green]{report}[/green]")
 
         self.history.append({"role": "user", "content": f"Test generation report for {class_name}"})
         self.history.append({"role": "assistant", "content": report})
@@ -1392,12 +1407,12 @@ class Coder:
         try:
             kt_files = resolve_doc_target(self.root, target, repo_map_files)
         except ValueError as e:
-            console.print(f"[yellow]{e}[/yellow]")
+            self.ui.say(f"[yellow]{e}[/yellow]")
             return
         for rel in list(kt_files):
             refused = redact.check_file(self.root, rel)
             if refused:
-                console.print(f"[red]{refused}[/red]")
+                self.ui.say(f"[red]{refused}[/red]")
                 kt_files.remove(rel)
                 continue
             why = textfile.problem(self.root / rel)
@@ -1408,7 +1423,7 @@ class Coder:
             return
 
         if len(kt_files) > 10:
-            if not (self.cfg.auto_approve or Confirm.ask(
+            if not (self.cfg.auto_approve or self.ui.confirm(
                     f"{len(kt_files)} source files found. Continue?", default=True)):
                 return
 
@@ -1422,9 +1437,9 @@ class Coder:
         for lang in dict.fromkeys(language_of(f) for f in kt_files):
             style = detect_kdoc_style(self.root, module_path, lang=lang)
             styles[lang] = style
-            console.print(f"[dim]{doc_name(lang)} style: "
-                           f"{'tags' if style['uses_tags'] else 'prose'}, "
-                           f"{style['summary_style']}, {style['max_width']} cols[/dim]")
+            self.ui.say(f"[dim]{doc_name(lang)} style: "
+                         f"{'tags' if style['uses_tags'] else 'prose'}, "
+                         f"{style['summary_style']}, {style['max_width']} cols[/dim]")
 
         notes_text = ""
         if self.cfg.notes_enabled:
@@ -1444,7 +1459,7 @@ class Coder:
             try:
                 source = path.read_text(encoding="utf-8", errors="replace")
             except OSError as e:
-                console.print(f"[yellow]Cannot read {rel}: {e}[/yellow]")
+                self.ui.say(f"[yellow]Cannot read {rel}: {e}[/yellow]")
                 continue
 
             lang = language_of(rel)
@@ -1477,8 +1492,8 @@ class Coder:
             if not to_doc:
                 continue
 
-            console.print(f"[dim][{file_idx + 1}/{len(kt_files)}] {rel}: "
-                           f"{len(to_doc)} declaration{'s' if len(to_doc) != 1 else ''}[/dim]")
+            self.ui.say(f"[dim][{file_idx + 1}/{len(kt_files)}] {rel}: "
+                         f"{len(to_doc)} declaration{'s' if len(to_doc) != 1 else ''}[/dim]")
 
             # Batch processing
             batch_size = self.cfg.doc_per_step
@@ -1496,8 +1511,8 @@ class Coder:
                 )
                 text = self._call_model(messages)
                 if text is None:
-                    console.print(f"[yellow]No reply from the model for {rel}; "
-                                   f"skipping this batch.[/yellow]")
+                    self.ui.say(f"[yellow]No reply from the model for {rel}; "
+                                 f"skipping this batch.[/yellow]")
                     continue
 
                 # Parse and apply SEARCH/REPLACE blocks
@@ -1519,9 +1534,9 @@ class Coder:
                         self._save_undo(all_changed, rel, current_source)
                         path.write_bytes(data)
                     else:
-                        console.print(f"[yellow]The model did not return usable edits for {rel} "
-                                       f"(no SEARCH/REPLACE blocks and no single code block). "
-                                       f"Skipping.[/yellow]")
+                        self.ui.say(f"[yellow]The model did not return usable edits for {rel} "
+                                     f"(no SEARCH/REPLACE blocks and no single code block). "
+                                     f"Skipping.[/yellow]")
                         continue
                 else:
                     # Apply blocks
@@ -1545,12 +1560,12 @@ class Coder:
                             if not errors:
                                 break
                         if errors:
-                            console.print(f"[yellow]{len(errors)} edit block(s) for {rel} "
-                                           f"did not match the file after {self.cfg.doc_max_fix} "
-                                           f"retries.[/yellow]")
+                            self.ui.say(f"[yellow]{len(errors)} edit block(s) for {rel} "
+                                         f"did not match the file after {self.cfg.doc_max_fix} "
+                                         f"retries.[/yellow]")
 
                 if not batch_changed:
-                    console.print(f"[yellow]Nothing applied for {rel} in this batch.[/yellow]")
+                    self.ui.say(f"[yellow]Nothing applied for {rel} in this batch.[/yellow]")
                     continue
 
                 # Normalise KDoc indentation to match each declaration, then
@@ -1562,8 +1577,8 @@ class Coder:
                 new_source = path.read_text(encoding="utf-8", errors="replace")
                 diff_line = verify_code_unchanged(current_source, new_source)
                 if diff_line is not None:
-                    console.print(f"[red]Code change detected at line {diff_line} in {rel}. "
-                                   f"Reverting batch.[/red]")
+                    self.ui.say(f"[red]Code change detected at line {diff_line} in {rel}. "
+                                 f"Reverting batch.[/red]")
                     path.write_bytes(current_bytes)
                     code_verified = False
                     continue
@@ -1571,8 +1586,8 @@ class Coder:
                 # Verify KDoc balanced
                 unmatched = verify_kdoc_balanced(new_source)
                 if unmatched is not None:
-                    console.print(f"[red]Unmatched /** at line {unmatched} in {rel}. "
-                                   f"Reverting batch.[/red]")
+                    self.ui.say(f"[red]Unmatched /** at line {unmatched} in {rel}. "
+                                 f"Reverting batch.[/red]")
                     path.write_bytes(current_bytes)
                     code_verified = False
                     continue
@@ -1601,7 +1616,7 @@ class Coder:
             total_documented, files_changed, total_skipped_existing,
             total_skipped_override, total_updated, code_verified,
         )
-        console.print(f"\n[green]{report}[/green]")
+        self.ui.say(f"\n[green]{report}[/green]")
 
         self.history.append({"role": "user", "content": f"/doc {target}"})
         self.history.append({"role": "assistant", "content": report})
@@ -1610,17 +1625,17 @@ class Coder:
 
     def undo(self) -> None:
         if not self.undo_stack:
-            console.print("[dim]Nothing to undo.[/dim]")
+            self.ui.say("[dim]Nothing to undo.[/dim]")
             return
         for rel, old in self.undo_stack.pop().items():
             path = self.root / rel
             if old is None:
                 path.unlink(missing_ok=True)
                 self.editable.pop(rel, None)
-                console.print(f"[dim]Removed new file {rel}[/dim]")
+                self.ui.say(f"[dim]Removed new file {rel}[/dim]")
             else:
                 path.write_bytes(old)
-                console.print(f"[dim]Restored {rel}[/dim]")
+                self.ui.say(f"[dim]Restored {rel}[/dim]")
         self.history.append({"role": "user", "content": "I undid your last edits; the files are back "
                              "to how they were before. Don't redo them unless I ask."})
         self.history.append({"role": "assistant", "content": "Ok."})
@@ -1628,9 +1643,9 @@ class Coder:
 
     def show_diff(self) -> None:
         if not self.last_diffs:
-            console.print("[dim]No edits in the last request.[/dim]")
+            self.ui.say("[dim]No edits in the last request.[/dim]")
         for d in self.last_diffs:
-            console.print(Syntax(d, "diff", theme="ansi_dark"))
+            self.ui.say(Syntax(d, "diff", theme="ansi_dark"))
 
     def micro(self, request: str) -> None:
         """Run a request through the micro-agent loop.
@@ -1641,15 +1656,15 @@ class Coder:
         other request goes to the edit loop (Locator/Planner/Editor/...).
         """
         if self.mode != "code":
-            console.print("[yellow]/micro only runs in code mode.[/yellow]")
+            self.ui.say("[yellow]/micro only runs in code mode.[/yellow]")
             return
         from .micro import MicroOrchestrator, AnalysisOrchestrator, is_analysis_request
         if is_analysis_request(request):
-            console.print("[dim]Read-only analysis request: running the analysis "
-                          "pipeline (no source files will be edited).[/dim]")
-            AnalysisOrchestrator(self).run(request)
+            self.ui.say("[dim]Read-only analysis request: running the analysis "
+                        "pipeline (no source files will be edited).[/dim]")
+            AnalysisOrchestrator(self, ui=self._ui_given).run(request)
         else:
-            MicroOrchestrator(self).run(request)
+            MicroOrchestrator(self, ui=self._ui_given).run(request)
 
     def analyze(self, request: str) -> None:
         """Run the read-only analysis pipeline directly (Locator/Analyst/Writer).
@@ -1659,10 +1674,10 @@ class Coder:
         the request does not look like a read request.
         """
         if self.mode != "code":
-            console.print("[yellow]/analyze only runs in code mode.[/yellow]")
+            self.ui.say("[yellow]/analyze only runs in code mode.[/yellow]")
             return
         from .micro import AnalysisOrchestrator
-        AnalysisOrchestrator(self).run(request)
+        AnalysisOrchestrator(self, ui=self._ui_given).run(request)
 
     def jira_plan(self, key: str) -> None:
         """Read a Jira issue and print an ordered subtask plan (read-only).
@@ -1673,15 +1688,15 @@ class Coder:
         (AGENT_JIRA_URL / AGENT_JIRA_EMAIL / AGENT_JIRA_TOKEN).
         """
         if self.mode != "code":
-            console.print("[yellow]/jira-plan only runs in code mode.[/yellow]")
+            self.ui.say("[yellow]/jira-plan only runs in code mode.[/yellow]")
             return
         from .micro import JiraPlanOrchestrator
-        JiraPlanOrchestrator(self).run(key)
+        JiraPlanOrchestrator(self, ui=self._ui_given).run(key)
 
     def run(self, command: str) -> None:
         failed = True
         try:
-            with running(command):
+            with running(command, self._ui_given):
                 r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
                                    text=True, timeout=600)
             output = relative_paths((r.stdout + r.stderr).strip(), self.root)
@@ -1689,14 +1704,14 @@ class Coder:
             failed = r.returncode != 0
         except subprocess.TimeoutExpired:
             output, status = "(timed out after 600s)", "timeout"
-        console.print(output[-5000:] if output else "(no output)", markup=False, highlight=False)
-        console.print(f"[dim]{status}[/dim]")
-        if output and Confirm.ask("Add the output to the chat?", default=failed):
+        self.ui.say(output[-5000:] if output else "(no output)", markup=False, highlight=False)
+        self.ui.say(f"[dim]{status}[/dim]")
+        if output and self.ui.confirm("Add the output to the chat?", default=failed):
             text = output if len(output) < 8000 else "...(truncated)...\n" + output[-8000:]
             redact.note_untrusted(text, "log")
             self.history.append({"role": "user", "content": f"I ran `{command}` ({status}):\n```\n{text}\n```"})
             self.history.append({"role": "assistant", "content": "Ok, I've seen the output."})
-            console.print("[dim]Added. Now ask, e.g. 'fix the failing test'.[/dim]")
+            self.ui.say("[dim]Added. Now ask, e.g. 'fix the failing test'.[/dim]")
 
 
 # ---- CLI ---------------------------------------------------------------------------------
@@ -1727,7 +1742,7 @@ def main(
         cfg.model = model
     if base_url:
         cfg.base_url = base_url
-    redact.set_reporter(redact.rich_reporter(console))
+    redact.set_reporter(redact.rich_reporter(_ui))
     redact.startup_notice(cfg)
     if init_notes:
         _do_init_notes(cfg)
@@ -1761,24 +1776,24 @@ def main(
         return
 
     if message:
-        if not route_intent(cfg, coder, message, console):
+        if not route_intent(cfg, coder, message, _ui):
             coder.send(message)
         return
 
-    console.print(f"[bold]coder[/bold] · {cfg.model} @ {cfg.base_url} · {cfg.workdir}")
+    _ui.say(f"[bold]coder[/bold] · {cfg.model} @ {cfg.base_url} · {cfg.workdir}")
     if coder.android_info is not None:
         mods = format_detected_modules(coder.android_info["modules"])
-        console.print(f"[dim]Android project detected (modules: {mods})[/dim]")
+        _ui.say(f"[dim]Android project detected (modules: {mods})[/dim]")
     if cfg.notes_enabled:
         notes_path, notes_text = load_notes(cfg.workdir, cfg.notes_file, cfg.notes_chars)
         if notes_path:
-            console.print(f"[dim]Project notes: {notes_path.name} ({len(notes_text):,} chars)[/dim]")
+            _ui.say(f"[dim]Project notes: {notes_path.name} ({len(notes_text):,} chars)[/dim]")
     if coder.skills:
-        console.print(f"[dim]Skills: {len(coder.skills)} loaded[/dim]")
+        _ui.say(f"[dim]Skills: {len(coder.skills)} loaded[/dim]")
     if coder.repo_map is not None:
-        with console.status("[dim]indexing repo map...[/dim]"):
+        with _ui.status("[dim]indexing repo map...[/dim]"):
             total, _ = coder.repo_map.build()
-        console.print(f"[dim]Repo map: {total} files. Type /help for commands.[/dim]")
+        _ui.say(f"[dim]Repo map: {total} files. Type /help for commands.[/dim]")
     coder.list_files()
 
     def use_completer() -> None:
@@ -1790,7 +1805,7 @@ def main(
 
     use_completer()
     folders = Folders(base_cfg, coder, lambda c: Coder(c, mode=start_mode))
-    console.print()
+    _ui.say()
 
     while True:
         n = len(coder.editable) + len(coder.read_only)
@@ -1809,7 +1824,7 @@ def main(
             if cmd in ("/exit", "/quit"):
                 break
             elif cmd == "/help":
-                console.print(HELP, markup=False, highlight=False)
+                _ui.say(HELP, markup=False, highlight=False)
             elif cmd == "/cd":
                 switched = folders.cd(arg)
                 if switched:
@@ -1829,19 +1844,19 @@ def main(
             elif cmd == "/mode":
                 if arg in ("ask", "code"):
                     coder.mode = arg
-                    console.print(f"[dim]Mode: {arg}[/dim]")
+                    _ui.say(f"[dim]Mode: {arg}[/dim]")
                 else:
-                    console.print("[yellow]Use /mode ask or /mode code[/yellow]")
+                    _ui.say("[yellow]Use /mode ask or /mode code[/yellow]")
             elif cmd == "/ask":
                 coder.send(arg, mode="ask") if arg else setattr(coder, "mode", "ask")
             elif cmd == "/code":
                 coder.send(arg, mode="code") if arg else setattr(coder, "mode", "code")
             elif cmd == "/micro":
-                coder.micro(arg) if arg else console.print("[yellow]Usage: /micro <request>[/yellow]")
+                coder.micro(arg) if arg else _ui.say("[yellow]Usage: /micro <request>[/yellow]")
             elif cmd == "/analyze":
-                coder.analyze(arg) if arg else console.print("[yellow]Usage: /analyze <request>[/yellow]")
+                coder.analyze(arg) if arg else _ui.say("[yellow]Usage: /analyze <request>[/yellow]")
             elif cmd in ("/jira-plan", "/jira_plan"):
-                coder.jira_plan(arg) if arg else console.print("[yellow]Usage: /jira-plan <ISSUE-KEY>[/yellow]")
+                coder.jira_plan(arg) if arg else _ui.say("[yellow]Usage: /jira-plan <ISSUE-KEY>[/yellow]")
             elif cmd == "/undo":
                 coder.undo()
             elif cmd == "/diff":
@@ -1851,41 +1866,41 @@ def main(
                 errors = coder.run_lint(lint_files)
                 if errors:
                     for e in errors:
-                        console.print(f"[yellow]{e}[/yellow]")
-                    if Confirm.ask("Ask the model to fix them?", default=True):
+                        _ui.say(f"[yellow]{e}[/yellow]")
+                    if _ui.confirm("Ask the model to fix them?", default=True):
                         feedback = "\n\n".join(errors)
                         coder.send(f"Fix these lint errors:\n\n{feedback}", mode="code")
                 else:
-                    console.print("[green]Lint: passed[/green]")
+                    _ui.say("[green]Lint: passed[/green]")
             elif cmd == "/test":
                 if not coder.cfg.test_cmd:
-                    console.print("[yellow]No test command set. Set AGENT_TEST_CMD.[/yellow]")
+                    _ui.say("[yellow]No test command set. Set AGENT_TEST_CMD.[/yellow]")
                 else:
-                    console.print(f"[dim]Running: {coder.cfg.test_cmd}[/dim]")
+                    _ui.say(f"[dim]Running: {coder.cfg.test_cmd}[/dim]")
                     err = coder.run_test()
                     if err:
                         truncated = truncate_output(err, coder.cfg.check_output_chars)
-                        console.print(truncated[-3000:], markup=False, highlight=False)
-                        console.print("[red]Tests failed.[/red]")
-                        if Confirm.ask("Ask the model to fix them?", default=True):
+                        _ui.say(truncated[-3000:], markup=False, highlight=False)
+                        _ui.say("[red]Tests failed.[/red]")
+                        if _ui.confirm("Ask the model to fix them?", default=True):
                             coder.send(f"Fix these test failures:\n\n{truncated}", mode="code")
                     else:
-                        console.print("[green]Tests passed.[/green]")
+                        _ui.say("[green]Tests passed.[/green]")
             elif cmd == "/autotest":
                 if arg in ("on", "1"):
                     coder.cfg.auto_test = True
-                    console.print("[dim]Auto-test: on[/dim]")
+                    _ui.say("[dim]Auto-test: on[/dim]")
                 elif arg in ("off", "0"):
                     coder.cfg.auto_test = False
-                    console.print("[dim]Auto-test: off[/dim]")
+                    _ui.say("[dim]Auto-test: off[/dim]")
                 else:
                     state = "on" if coder.cfg.auto_test else "off"
-                    console.print(f"[dim]Auto-test: {state}. Usage: /autotest on|off[/dim]")
+                    _ui.say(f"[dim]Auto-test: {state}. Usage: /autotest on|off[/dim]")
             elif cmd == "/compile":
                 if coder.android_info is None:
-                    console.print("[yellow]No Android/Gradle project detected.[/yellow]")
+                    _ui.say("[yellow]No Android/Gradle project detected.[/yellow]")
                 elif coder.cfg.compile_enabled != "on":
-                    console.print("[yellow]Compile check is off (AGENT_COMPILE=off).[/yellow]")
+                    _ui.say("[yellow]Compile check is off (AGENT_COMPILE=off).[/yellow]")
                 else:
                     modules = coder.android_info["modules"]
                     if arg == "all":
@@ -1898,149 +1913,149 @@ def main(
                     else:
                         compile_files = list(coder.editable)
                     if not compile_files:
-                        console.print("[dim]No files in the chat to compile.[/dim]")
+                        _ui.say("[dim]No files in the chat to compile.[/dim]")
                     else:
                         err = coder._run_compile_check(compile_files, set(compile_files))
                         if err:
-                            if Confirm.ask("Ask the model to fix them?", default=True):
+                            if _ui.confirm("Ask the model to fix them?", default=True):
                                 coder.send(f"Fix these compile errors:\n\n{err}", mode="code")
                         elif err is None:
                             pass  # already printed pass/skip message
             elif cmd == "/modules":
                 if coder.android_info is None:
-                    console.print("[dim]No Android/Gradle project detected.[/dim]")
+                    _ui.say("[dim]No Android/Gradle project detected.[/dim]")
                 else:
                     modules = coder.android_info["modules"]
-                    console.print("[dim]Detected modules:[/dim]")
+                    _ui.say("[dim]Detected modules:[/dim]")
                     for mod_name in sorted(modules):
                         info = modules[mod_name]
                         kind = "Android" if info["android"] else "Kotlin/JVM"
-                        console.print(f"  {module_display_name(mod_name)} ({info['path']}) [{kind}]")
+                        _ui.say(f"  {module_display_name(mod_name)} ({info['path']}) [{kind}]")
                     in_chat = list(coder.editable) + list(coder.read_only)
                     if in_chat:
-                        console.print("[dim]File → module mapping:[/dim]")
+                        _ui.say("[dim]File → module mapping:[/dim]")
                         for f in in_chat:
                             mod = map_file_to_module(f, modules)
                             mod_disp = module_display_name(mod) if mod else "(none)"
-                            console.print(f"  {f} → {mod_disp}")
+                            _ui.say(f"  {f} → {mod_disp}")
             elif cmd == "/test-gen":
                 parts = arg.split()
                 tg_target = parts[0] if parts else ""
                 tg_method = parts[1] if len(parts) > 1 else ""
                 if not tg_target:
-                    console.print("[yellow]Usage: /test-gen <class|file> \\[method][/yellow]")
+                    _ui.say("[yellow]Usage: /test-gen <class|file> \\[method][/yellow]")
                 else:
                     coder.test_gen(tg_target, tg_method)
             elif cmd == "/doc":
                 if not arg:
-                    console.print("[yellow]Usage: /doc <class|file|folder> [--update][/yellow]")
+                    _ui.say("[yellow]Usage: /doc <class|file|folder> [--update][/yellow]")
                 else:
                     doc_update = "--update" in arg
                     doc_target = arg.replace("--update", "").strip()
                     if doc_target:
                         coder.doc_gen(doc_target, update_mode=doc_update)
                     else:
-                        console.print("[yellow]Usage: /doc <class|file|folder> [--update][/yellow]")
+                        _ui.say("[yellow]Usage: /doc <class|file|folder> [--update][/yellow]")
             elif cmd == "/review":
                 coder.review(arg)
             elif cmd == "/debt":
                 from .debt import find_shortcuts, format_debt
-                console.print(format_debt(find_shortcuts(coder.root)), markup=False, highlight=False)
+                _ui.say(format_debt(find_shortcuts(coder.root)), markup=False, highlight=False)
             elif cmd == "/skills":
-                console.print(list_skills_display(coder.skills))
+                _ui.say(list_skills_display(coder.skills))
             elif cmd == "/skill":
                 if not arg or arg == "off":
                     coder._pinned_skill = None
-                    console.print("[dim]Skill unpinned.[/dim]")
+                    _ui.say("[dim]Skill unpinned.[/dim]")
                 else:
                     match = [s for s in coder.skills if s.name == arg]
                     if match:
                         coder._pinned_skill = match[0]
-                        console.print(f"[dim]Skill pinned: {match[0].name}[/dim]")
+                        _ui.say(f"[dim]Skill pinned: {match[0].name}[/dim]")
                     else:
-                        console.print(f"[yellow]No skill named '{arg}'. Use /skills to list.[/yellow]")
+                        _ui.say(f"[yellow]No skill named '{arg}'. Use /skills to list.[/yellow]")
             elif cmd == "/notes":
                 if cfg.notes_enabled:
                     notes_path, notes_text = load_notes(cfg.workdir, cfg.notes_file, cfg.notes_chars, warn_once=False)
                     if notes_path:
-                        console.print(f"[dim]Notes file: {notes_path}[/dim]")
-                        console.print(notes_text, markup=False, highlight=False)
+                        _ui.say(f"[dim]Notes file: {notes_path}[/dim]")
+                        _ui.say(notes_text, markup=False, highlight=False)
                     else:
-                        console.print("[dim]No project notes file found. Create one with:\n"
-                                      "  coder --init-notes\n"
-                                      "Or create AGENT.md in the project root.[/dim]")
+                        _ui.say("[dim]No project notes file found. Create one with:\n"
+                                "  coder --init-notes\n"
+                                "Or create AGENT.md in the project root.[/dim]")
                 else:
-                    console.print("[dim]Project notes disabled (AGENT_NOTES=0).[/dim]")
+                    _ui.say("[dim]Project notes disabled (AGENT_NOTES=0).[/dim]")
             elif cmd == "/run":
-                coder.run(arg) if arg else console.print("[yellow]Usage: /run <command>[/yellow]")
+                coder.run(arg) if arg else _ui.say("[yellow]Usage: /run <command>[/yellow]")
             elif cmd == "/map":
                 if coder.repo_map is None:
-                    console.print("[dim]Repo map is off (AGENT_MAP=0).[/dim]")
+                    _ui.say("[dim]Repo map is off (AGENT_MAP=0).[/dim]")
                 else:
                     coder.repo_map.build()
-                    console.print(coder.repo_map.render(query=arg, budget=cfg.map_chars),
-                                  markup=False, highlight=False)
+                    _ui.say(coder.repo_map.render(query=arg, budget=cfg.map_chars),
+                            markup=False, highlight=False)
             elif cmd == "/tokens":
                 coder.token_report()
             elif cmd == "/clear":
                 coder.history.clear()
-                console.print("[dim]History cleared.[/dim]")
+                _ui.say("[dim]History cleared.[/dim]")
             elif cmd == "/reset":
                 coder.history.clear()
                 coder.drop([])
             elif cmd == "/check":
-                console.print(", ".join(list_models(cfg)))
+                _ui.say(", ".join(list_models(cfg)))
             elif cmd == "/model":
-                switch_model(cfg, arg, console)
+                switch_model(cfg, arg, _ui)
             elif text.startswith("/"):
-                console.print(f"[yellow]Unknown command {cmd}. Type /help.[/yellow]")
-            elif not route_intent(cfg, coder, text, console):
+                _ui.say(f"[yellow]Unknown command {cmd}. Type /help.[/yellow]")
+            elif not route_intent(cfg, coder, text, _ui):
                 coder.send(text)
         except KeyboardInterrupt:
-            console.print("\n[yellow]Interrupted.[/yellow]")
-        console.print()
+            _ui.say("\n[yellow]Interrupted.[/yellow]")
+        _ui.say()
 
 
 def _do_init_notes(cfg: Config) -> None:
     """Generate AGENT.md by asking the model about the project."""
     if notes_exist(cfg.workdir, cfg.notes_file):
-        console.print("[yellow]A project notes file already exists. "
-                      "Edit it directly or delete it first.[/yellow]")
+        _ui.say("[yellow]A project notes file already exists. "
+                "Edit it directly or delete it first.[/yellow]")
         return
 
     from .repomap import RepoMap
     rm = RepoMap(cfg.workdir)
-    with console.status("[dim]indexing repo...[/dim]"):
+    with _ui.status("[dim]indexing repo...[/dim]"):
         rm.build()
     map_text = rm.render(budget=cfg.map_chars)
     info = gather_init_info(cfg.workdir, map_text)
     prompt = INIT_PROMPT.format(info=info)
 
-    console.print("[dim]Asking the model to draft project notes...[/dim]")
+    _ui.say("[dim]Asking the model to draft project notes...[/dim]")
     from .llm import chat as llm_chat, LLMError
     messages = [
         {"role": "system", "content": "You are a helpful assistant. Write concise, accurate project documentation."},
         {"role": "user", "content": prompt},
     ]
     try:
-        with console.status("[dim]waiting for model...[/dim]"):
+        with _ui.status("[dim]waiting for model...[/dim]"):
             reply = llm_chat(cfg, messages)
     except LLMError as e:
-        console.print(f"[red]{e}[/red]")
+        _ui.say(f"[red]{e}[/red]")
         return
 
     draft = reply.content.strip()
-    console.print("\n" + draft + "\n")
+    _ui.say("\n" + draft + "\n")
 
-    if not Confirm.ask("Save as AGENT.md?", default=True):
-        console.print("[dim]Not saved.[/dim]")
+    if not _ui.confirm("Save as AGENT.md?", default=True):
+        _ui.say("[dim]Not saved.[/dim]")
         return
 
     out = cfg.workdir / "AGENT.md"
     out.write_text(draft + "\n", encoding="utf-8")
-    console.print(f"[green]Saved {out}[/green]")
-    console.print("[dim]Review and edit it — the model drafted it from your code, "
-                  "so check that it's accurate.[/dim]")
+    _ui.say(f"[green]Saved {out}[/green]")
+    _ui.say("[dim]Review and edit it — the model drafted it from your code, "
+            "so check that it's accurate.[/dim]")
 
 
 if __name__ == "__main__":
