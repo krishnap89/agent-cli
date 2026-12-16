@@ -13,8 +13,9 @@ import fnmatch
 import glob
 import re
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import typer
 from rich.console import Console
@@ -240,6 +241,10 @@ def cannot_edit(rel: str, why: str) -> str:
 class Coder:
     ui: UI = _ui
     _ui_given: Optional[UI] = None
+    # /review offers to add the reviewed files to the chat (off where there is no chat of files)
+    offer_reviewed_files = True
+    # /test-gen asks about the plan once; a front end may ask again after each revision
+    plan_asks_again = False
 
     def __init__(self, cfg: Config, mode: str = "code", ui: Optional[UI] = None):
         self.cfg = cfg
@@ -669,6 +674,21 @@ class Coder:
         path.write_bytes(data)
         return None
 
+    def _gradle(self, tasks: List[str], timeout: int) -> Tuple[bool, str]:
+        """Run ./gradlew with these tasks. Returns (passed, output)."""
+        return run_gradle(self.root, tasks, self.cfg.gradle_args, timeout, ui=self._ui_given)
+
+    @contextmanager
+    def _step(self, say: str, title: str, kind: str = "think",
+              files: Sequence[str] = ()) -> Iterator[Callable[[str], None]]:
+        """One stage of a command: a review chunk, a file being documented. The
+        terminal prints `say`; an editor shows the stage as a tool call titled
+        `title` (kind: read, think or edit) on `files`. Yields progress(text),
+        a note on how the stage is going, which the terminal does not print."""
+        if say:
+            self.ui.say(f"[dim]{say}[/dim]")
+        yield lambda text: None
+
     def _refuse(self, rel: str, why: str) -> Refusal:
         message = cannot_edit(rel, why)
         self.ui.say(f"[red]{safe_markup(message)}[/red]")
@@ -821,9 +841,10 @@ class Coder:
     def _run_compile_check(
         self,
         changed_files: List[str],
-        changed_set: set,
+        changed_set: Optional[set],
     ) -> Optional[str]:
-        """Run Gradle compile check if applicable. Returns error text for model or None."""
+        """Run Gradle compile check if applicable. Returns error text for model or None.
+        changed_set: the files the model changed, whose errors count; None: all errors count."""
         if self.cfg.compile_enabled != "on" or self.android_info is None:
             return None
 
@@ -835,9 +856,7 @@ class Coder:
         task_desc = " ".join(tasks)
         self.ui.say(f"[dim]Compile: ./gradlew {task_desc}[/dim]")
 
-        passed, output = run_gradle(
-            self.root, tasks, self.cfg.gradle_args, self.cfg.compile_timeout, ui=self._ui_given,
-        )
+        passed, output = self._gradle(tasks, self.cfg.compile_timeout)
 
         self.last_checks.compile = passed
         if passed:
@@ -854,8 +873,10 @@ class Coder:
             return None
 
         errors, all_pre_existing = parse_kotlin_errors(
-            output, self.root, changed_set,
+            output, self.root, changed_set or set(),
         )
+        if changed_set is None:
+            all_pre_existing = False
 
         if all_pre_existing and errors:
             files_str = ", ".join(sorted(set(e["file"] for e in errors if e["file"])))
@@ -957,7 +978,10 @@ class Coder:
         split = needs_split(material, budget)
         split_label = ", split per commit" if is_commits and split else (", split per file" if split else "")
         mat_size = len(material)
-        self.ui.say(f"[dim]Reviewing {desc}: {mat_size:,} chars{split_label}[/dim]")
+        with self._step(f"Reviewing {desc}: {mat_size:,} chars{split_label}", f"Read {desc}",
+                        "read", files) as progress:
+            progress(f"{len(files)} file{'' if len(files) == 1 else 's'}, {mat_size:,} chars"
+                     f"{split_label}" + "".join(f"\n- {f}" for f in files[:50]))
 
         if is_commits and split:
             review_text = self._review_split_commits(material, desc)
@@ -977,7 +1001,7 @@ class Coder:
 
         not_in_chat = [f for f in files
                        if f not in self.editable and f not in self.read_only]
-        if not_in_chat:
+        if not_in_chat and self.offer_reviewed_files:
             self.ui.say(f"\n[cyan]Reviewed files not in chat: {', '.join(not_in_chat[:10])}[/cyan]")
             if self.ui.confirm("Add them so you can ask for fixes?", default=True):
                 self.add(not_in_chat[:10])
@@ -1010,9 +1034,9 @@ class Coder:
         findings = []  # type: List[str]
         branch_note = material_branch_note(material)  # whole diff: tests may be in another chunk
         for i, (fname, chunk) in enumerate(chunks):
-            self.ui.say(f"[dim]  [{i + 1}/{len(chunks)}] {fname}[/dim]")
             messages = build_review_messages(chunk, fname, branch_note)
-            text = self._call_model(messages)
+            with self._step(f"  [{i + 1}/{len(chunks)}] {fname}", f"Review {fname}", "think", [fname]):
+                text = self._call_model(messages)
             if text is None:
                 return None
             findings.append(f"## {fname}\n{text}")
@@ -1033,9 +1057,9 @@ class Coder:
         findings = []  # type: List[str]
         branch_note = material_branch_note(material)  # whole diff: tests may be in another chunk
         for i, (header, chunk) in enumerate(chunks):
-            self.ui.say(f"[dim]  [{i + 1}/{len(chunks)}] {header}[/dim]")
             messages = build_review_messages(chunk, f"commit {header}", branch_note)
-            text = self._call_model(messages)
+            with self._step(f"  [{i + 1}/{len(chunks)}] {header}", f"Review commit {header}", "think"):
+                text = self._call_model(messages)
             if text is None:
                 return None
             findings.append(f"## {header}\n{text}")
@@ -1049,8 +1073,10 @@ class Coder:
 
     # ---- test-gen --------------------------------------------------------------------------
 
-    def test_gen(self, target: str, method: str = "", auto_accept: bool = False) -> None:
-        """Generate unit tests for a Kotlin class."""
+    def test_gen(self, target: str, method: str = "", auto_accept: bool = False,
+                 revise: Optional[Tuple[str, str]] = None) -> None:
+        """Generate unit tests for a Kotlin class. revise: (a plan shown earlier,
+        the user's answer to it): continue from that plan instead of a new one."""
         if self.android_info is None:
             self.ui.say("[yellow]No Android/Gradle project detected.[/yellow]")
             return
@@ -1163,12 +1189,14 @@ class Coder:
             {"role": "system", "content": ASK_SYSTEM},
             {"role": "user", "content": ctx + "\n\n" + plan_prompt},
         ]
-        self.ui.say("[dim]Generating test plan...[/dim]")
-        plan_text = self._call_model(plan_messages)
-        if plan_text is None:
-            return
-
-        show(plan_text, ui=self._ui_given)
+        if revise is not None:
+            plan_text = revise[0]
+        else:
+            self.ui.say("[dim]Generating test plan...[/dim]")
+            plan_text = self._call_model(plan_messages)
+            if plan_text is None:
+                return
+            show(plan_text, ui=self._ui_given)
 
         if unknown_types:
             names = ", ".join(unknown_types)
@@ -1179,14 +1207,12 @@ class Coder:
                 "to supply it, or accept to let the model infer.[/dim]"
             )
 
-        if self.cfg.testgen_plan and not auto_accept:
-            self.ui.say(r"[cyan]\[a]ccept, \[c]ancel, add a path, or type changes[/cyan]", highlight=False)
-            try:
-                choice = read_message("[dim]plan › [/dim]").strip()
-            except (EOFError, KeyboardInterrupt):
-                return
+        choice = revise[1].strip() if revise is not None else None
+        if choice is None and self.cfg.testgen_plan and not auto_accept:
+            choice = self._plan_choice(target, method, plan_text)
+        while choice is not None:
             if choice.lower() in ("c", "cancel"):
-                self.ui.say("[dim]Cancelled.[/dim]")
+                self._plan_cancelled(target, method, plan_text)
                 return
             # A path to a source file: add it to context, drop it from unknowns,
             # and regenerate the plan so the model plans against the real type.
@@ -1219,6 +1245,11 @@ class Coder:
                 if plan_text is None:
                     return
                 show(plan_text, ui=self._ui_given)
+            else:
+                break  # accepted
+            if not (self.plan_asks_again and self.cfg.testgen_plan and not auto_accept):
+                break
+            choice = self._plan_choice(target, method, plan_text)
 
         # Step 6: Write tests
         changed = {}  # type: Dict[str, Optional[str]]
@@ -1291,10 +1322,7 @@ class Coder:
         compile_task = compile_test_task(mod, modules, self.cfg.android_variant)
         for fix_round in range(self.cfg.testgen_max_fix + 1):
             self.ui.say(f"[dim]Compile: ./gradlew {compile_task}[/dim]")
-            passed, output = run_gradle(
-                self.root, [compile_task], self.cfg.gradle_args, self.cfg.compile_timeout,
-                ui=self._ui_given,
-            )
+            passed, output = self._gradle([compile_task], self.cfg.compile_timeout)
             if passed:
                 self.ui.say("[dim]Compile: passed[/dim]")
                 break
@@ -1335,13 +1363,8 @@ class Coder:
         test_args = f'--tests "{test_fqcn}"'
         self.ui.say(f"[dim]Running: ./gradlew {test_task} {test_args}[/dim]")
 
-        test_passed, test_output = run_gradle(
-            self.root,
-            [test_task, "--tests", test_fqcn],
-            self.cfg.gradle_args,
-            self.cfg.test_timeout,
-            ui=self._ui_given,
-        )
+        test_passed, test_output = self._gradle([test_task, "--tests", test_fqcn],
+                                                self.cfg.test_timeout)
 
         # Parse results
         xml_path = find_junit_xml(self.root, mod_path, self.cfg.android_variant, test_fqcn)
@@ -1375,13 +1398,8 @@ class Coder:
                     if not self._fix_with_model(feedback, "tests", changed, ""):
                         break
                     # Re-run tests
-                    test_passed, test_output = run_gradle(
-                        self.root,
-                        [test_task, "--tests", test_fqcn],
-                        self.cfg.gradle_args,
-                        self.cfg.test_timeout,
-                        ui=self._ui_given,
-                    )
+                    test_passed, test_output = self._gradle([test_task, "--tests", test_fqcn],
+                                                            self.cfg.test_timeout)
                     if test_passed:
                         if xml_path and xml_path.is_file():
                             test_results = parse_junit_xml(xml_path)
@@ -1414,6 +1432,18 @@ class Coder:
 
         self.history.append({"role": "user", "content": f"Test generation report for {class_name}"})
         self.history.append({"role": "assistant", "content": report})
+
+    def _plan_choice(self, target: str, method: str, plan_text: str) -> str:
+        """What to do with the test plan just shown: "a" accept, "c" cancel, a
+        source path to add, or changes to make to it."""
+        self.ui.say(r"[cyan]\[a]ccept, \[c]ancel, add a path, or type changes[/cyan]", highlight=False)
+        try:
+            return read_message("[dim]plan › [/dim]").strip()
+        except (EOFError, KeyboardInterrupt):
+            return "c"
+
+    def _plan_cancelled(self, target: str, method: str, plan_text: str) -> None:
+        self.ui.say("[dim]Cancelled.[/dim]")
 
     # ---- doc (KDoc generation) -----------------------------------------------------------
 
@@ -1485,8 +1515,8 @@ class Coder:
         for file_idx, rel in enumerate(kt_files):
             path = self.root / rel
             try:
-                source = path.read_text(encoding="utf-8", errors="replace")
-            except OSError as e:
+                source = self._read_for_edit(path)
+            except (OSError, textfile.NotEditable) as e:
                 self.ui.say(f"[yellow]Cannot read {rel}: {e}[/yellow]")
                 continue
 
@@ -1520,57 +1550,46 @@ class Coder:
             if not to_doc:
                 continue
 
-            self.ui.say(f"[dim][{file_idx + 1}/{len(kt_files)}] {rel}: "
-                         f"{len(to_doc)} declaration{'s' if len(to_doc) != 1 else ''}[/dim]")
-
-            # Batch processing
+            # The batches are applied to the text here; the file is written once, at
+            # the end, so a batch that is reverted never reaches the disk.
             batch_size = self.cfg.doc_per_step
-            for batch_start in range(0, len(to_doc), batch_size):
-                batch = to_doc[batch_start:batch_start + batch_size]
-                batch_update = update_mode and all(d.has_kdoc for d in batch)
+            batches = [to_doc[i:i + batch_size] for i in range(0, len(to_doc), batch_size)]
+            say = (f"[{file_idx + 1}/{len(kt_files)}] {rel}: "
+                   f"{len(to_doc)} declaration{'s' if len(to_doc) != 1 else ''}")
+            with self._step(say, f"Document {rel}", "edit", [rel]) as progress:
+                working = source
+                documented = updated = 0
+                for batch_no, batch in enumerate(batches, 1):
+                    batch_update = update_mode and all(d.has_kdoc for d in batch)
+                    progress(f"Batch {batch_no}/{len(batches)}: " + ", ".join(d.name for d in batch))
+                    current_source = working
 
-                # Save original for guardrail
-                current_bytes = path.read_bytes()
-                current_source = path.read_text(encoding="utf-8", errors="replace")
-
-                messages = build_doc_messages(
-                    rel, current_source, batch, style,
-                    notes_text=notes_text, update_mode=batch_update, lang=lang,
-                )
-                text = self._call_model(messages)
-                if text is None:
-                    self.ui.say(f"[yellow]No reply from the model for {rel}; "
-                                 f"skipping this batch.[/yellow]")
-                    continue
-
-                # Parse and apply SEARCH/REPLACE blocks
-                batch_changed = {}  # type: Dict[str, Optional[str]]
-                blocks, problems = parse_edit_blocks(text, default_path=rel)
-                if not blocks:
-                    # Smaller models often ignore the SEARCH/REPLACE format and
-                    # just return the whole file in a fenced block. Recover it as
-                    # a full-file replacement; the guardrails below still verify
-                    # that only comments changed, so this stays safe.
-                    whole = extract_code_block(text)
-                    if whole is not None and whole.strip():
-                        try:
-                            data = textfile.encode(path, whole if whole.endswith("\n") else whole + "\n")
-                        except textfile.NotEditable as e:
-                            self._refuse(rel, str(e))
-                            continue
-                        batch_changed[rel] = current_source
-                        self._save_undo(all_changed, rel, current_source)
-                        path.write_bytes(data)
-                    else:
-                        self.ui.say(f"[yellow]The model did not return usable edits for {rel} "
-                                     f"(no SEARCH/REPLACE blocks and no single code block). "
-                                     f"Skipping.[/yellow]")
+                    messages = build_doc_messages(
+                        rel, current_source, batch, style,
+                        notes_text=notes_text, update_mode=batch_update, lang=lang,
+                    )
+                    text = self._call_model(messages)
+                    if text is None:
+                        self.ui.say(f"[yellow]No reply from the model for {rel}; "
+                                     f"skipping this batch.[/yellow]")
                         continue
-                else:
-                    # Apply blocks
-                    errors = self._apply(blocks, batch_changed, all_changed)
-                    if errors:
-                        for fix_round in range(self.cfg.doc_max_fix):
+
+                    blocks, problems = parse_edit_blocks(text, default_path=rel)
+                    if not blocks:
+                        # Smaller models often ignore the SEARCH/REPLACE format and
+                        # just return the whole file in a fenced block. Recover it as
+                        # a full-file replacement; the guardrails below still verify
+                        # that only comments changed, so this stays safe.
+                        whole = extract_code_block(text)
+                        if whole is None or not whole.strip():
+                            self.ui.say(f"[yellow]The model did not return usable edits for {rel} "
+                                         f"(no SEARCH/REPLACE blocks and no single code block). "
+                                         f"Skipping.[/yellow]")
+                            continue
+                        new = whole if whole.endswith("\n") else whole + "\n"
+                    else:
+                        new, errors = self._doc_apply(rel, current_source, blocks)
+                        for fix_round in range(self.cfg.doc_max_fix if errors else 0):
                             feedback = "\n\n".join(errors)
                             feedback += ("\n\nFix the failed SEARCH/REPLACE blocks above. Only resend "
                                          "the blocks that failed. Copy the SEARCH lines exactly.")
@@ -1584,7 +1603,7 @@ class Coder:
                             blocks, _ = parse_edit_blocks(text, default_path=rel)
                             if not blocks:
                                 break
-                            errors = self._apply(blocks, batch_changed, all_changed)
+                            new, errors = self._doc_apply(rel, new, blocks)
                             if not errors:
                                 break
                         if errors:
@@ -1592,43 +1611,40 @@ class Coder:
                                          f"did not match the file after {self.cfg.doc_max_fix} "
                                          f"retries.[/yellow]")
 
-                if not batch_changed:
-                    self.ui.say(f"[yellow]Nothing applied for {rel} in this batch.[/yellow]")
-                    continue
+                    if new == current_source:
+                        self.ui.say(f"[yellow]Nothing applied for {rel} in this batch.[/yellow]")
+                        continue
 
-                # Normalise KDoc indentation to match each declaration, then
-                # guardrail: verify only comments changed.
-                written = path.read_text(encoding="utf-8", errors="replace")
-                reindented = reindent_kdoc_blocks(written)
-                if reindented != written:
-                    path.write_bytes(textfile.encode(path, reindented))
-                new_source = path.read_text(encoding="utf-8", errors="replace")
-                diff_line = verify_code_unchanged(current_source, new_source)
-                if diff_line is not None:
-                    self.ui.say(f"[red]Code change detected at line {diff_line} in {rel}. "
-                                 f"Reverting batch.[/red]")
-                    path.write_bytes(current_bytes)
-                    code_verified = False
-                    continue
+                    # Normalise KDoc indentation to match each declaration, then
+                    # guardrail: verify only comments changed.
+                    new = reindent_kdoc_blocks(new)
+                    diff_line = verify_code_unchanged(current_source, new)
+                    if diff_line is not None:
+                        self.ui.say(f"[red]Code change detected at line {diff_line} in {rel}. "
+                                     f"Reverting batch.[/red]")
+                        code_verified = False
+                        continue
 
-                # Verify KDoc balanced
-                unmatched = verify_kdoc_balanced(new_source)
-                if unmatched is not None:
-                    self.ui.say(f"[red]Unmatched /** at line {unmatched} in {rel}. "
-                                 f"Reverting batch.[/red]")
-                    path.write_bytes(current_bytes)
-                    code_verified = False
-                    continue
+                    # Verify KDoc balanced
+                    unmatched = verify_kdoc_balanced(new)
+                    if unmatched is not None:
+                        self.ui.say(f"[red]Unmatched /** at line {unmatched} in {rel}. "
+                                     f"Reverting batch.[/red]")
+                        code_verified = False
+                        continue
 
-                if batch_update:
-                    total_updated += len(batch)
-                else:
-                    total_documented += len(batch)
+                    working = new
+                    if batch_update:
+                        updated += len(batch)
+                    else:
+                        documented += len(batch)
 
-            if rel in all_changed:
-                new_content = path.read_text(encoding="utf-8", errors="replace")
-                if new_content != all_changed[rel]:
+                if working != source and self._doc_write(rel, source, working, all_changed):
+                    total_documented += documented
+                    total_updated += updated
                     files_changed += 1
+                    progress(f"Documented {documented + updated} "
+                             f"declaration{'s' if documented + updated != 1 else ''}")
 
         if all_changed:
             self.last_diffs = []
@@ -1649,7 +1665,68 @@ class Coder:
         self.history.append({"role": "user", "content": f"/doc {target}"})
         self.history.append({"role": "assistant", "content": report})
 
+    def _doc_apply(self, rel: str, text: str, blocks) -> Tuple[str, List[str]]:
+        """/doc: apply edit blocks for `rel` to its text. Returns (new text, errors)."""
+        errors = []  # type: List[str]
+        for b in blocks:
+            try:
+                b_rel = self._rel(b.path.strip())
+            except ValueError as e:
+                errors.append(f"Edit for {b.path} rejected: {e}")
+                continue
+            if b_rel != rel:
+                errors.append(f"Edit for {b_rel} rejected: only {rel} is being documented now.")
+                continue
+            try:
+                text = apply_edit(text, b.search, b.replace)
+            except EditError as e:
+                errors.append(f"SEARCH/REPLACE block for {rel} failed.\n{e}\n\nThe failed block was:\n"
+                              f"<<<<<<< SEARCH\n{b.search}=======\n{b.replace}>>>>>>> REPLACE")
+        return text, errors
+
+    def _doc_write(self, rel: str, old: str, new: str, all_changed: Dict[str, Optional[str]]) -> bool:
+        """/doc: write one documented file, as one step of the command's undo."""
+        if rel not in self.editable and not self.cfg.auto_approve:
+            if not self.ui.confirm(f"The model wants to edit {rel}, which isn't in the chat. Allow?",
+                                   default=True):
+                self.ui.say(f"[yellow]{rel} left unchanged.[/yellow]")
+                return False
+            self.add([rel])
+        path = self.root / rel
+        try:
+            data = textfile.encode(path, new)
+        except textfile.NotEditable as e:
+            self._refuse(rel, str(e))
+            return False
+        if self._write_edit(rel, old, new, data, lambda: self._save_undo(all_changed, rel, old)):
+            return False
+        self.editable.setdefault(rel, None)
+        return True
+
     # ---- commands -------------------------------------------------------------------------
+
+    def compile(self, arg: str = "", fix: Optional[Callable[[str], None]] = None) -> None:
+        """/compile: compile the modules of the files in the chat, or every module
+        ("all", or no files in the chat). Offers to have the model fix errors:
+        fix(errors), by default a code-mode request."""
+        if self.android_info is None:
+            self.ui.say("[yellow]No Android/Gradle project detected.[/yellow]")
+            return
+        if self.cfg.compile_enabled != "on":
+            self.ui.say("[yellow]Compile check is off (AGENT_COMPILE=off).[/yellow]")
+            return
+        modules = self.android_info["modules"]
+        files = list(self.editable) + list(self.read_only)
+        if arg.strip() == "all" or not files:
+            # one stand-in source file per module that has code of its own
+            files = [f"{info['path']}/src/main/A.kt" for name, info in sorted(modules.items())
+                     if name != ":" or len(modules) == 1]
+        err = self._run_compile_check(files, None)  # asked for: every error counts
+        if err and self.ui.confirm("Ask the model to fix them?", default=True):
+            if fix is None:
+                self.send(f"Fix these compile errors:\n\n{err}", mode="code")
+            else:
+                fix(err)
 
     def undo(self) -> None:
         if not self.undo_stack:
@@ -1925,30 +2002,7 @@ def main(
                     state = "on" if coder.cfg.auto_test else "off"
                     _ui.say(f"[dim]Auto-test: {state}. Usage: /autotest on|off[/dim]")
             elif cmd == "/compile":
-                if coder.android_info is None:
-                    _ui.say("[yellow]No Android/Gradle project detected.[/yellow]")
-                elif coder.cfg.compile_enabled != "on":
-                    _ui.say("[yellow]Compile check is off (AGENT_COMPILE=off).[/yellow]")
-                else:
-                    modules = coder.android_info["modules"]
-                    if arg == "all":
-                        all_mod_files = []
-                        for mod_name, mod_info in modules.items():
-                            mod_path = mod_info["path"]
-                            for f in list(coder.editable) + list(coder.read_only):
-                                all_mod_files.append(f)
-                        compile_files = all_mod_files or list(coder.editable)
-                    else:
-                        compile_files = list(coder.editable)
-                    if not compile_files:
-                        _ui.say("[dim]No files in the chat to compile.[/dim]")
-                    else:
-                        err = coder._run_compile_check(compile_files, set(compile_files))
-                        if err:
-                            if _ui.confirm("Ask the model to fix them?", default=True):
-                                coder.send(f"Fix these compile errors:\n\n{err}", mode="code")
-                        elif err is None:
-                            pass  # already printed pass/skip message
+                coder.compile(arg)
             elif cmd == "/modules":
                 if coder.android_info is None:
                     _ui.say("[dim]No Android/Gradle project detected.[/dim]")

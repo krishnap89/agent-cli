@@ -18,7 +18,7 @@ class FakeUI(UI):
         yield StatusHandle(lambda t: self.events.append(("status_update", plain(t))))
         self.events.append(("status_end",))
 
-    def confirm(self, question, default):
+    def confirm(self, question, default, labels=None):
         answer = self.answers.pop(0) if self.answers else default
         self.events.append(("confirm", plain(question), default, answer))
         return answer

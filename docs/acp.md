@@ -19,6 +19,8 @@ What you get:
 - **Files you mention** (`@file`, or dragged into the prompt) are added to the
   chat as editable files. When the model asks for other files, you are asked
   whether to add them.
+- **Slash commands**: `/review`, `/test-gen`, `/doc` and `/compile`, with their
+  progress shown as tool calls. See [Slash commands](#slash-commands).
 - **Stop** cancels the turn, including a pending approval.
 
 ## Agent mode
@@ -66,9 +68,56 @@ with the editor's "max turn requests" reason.
 Agent mode has a history of its own: switching between Agent and Code or Ask
 keeps each history, but they don't see each other's.
 
+## Slash commands
+
+The editor lists the commands of the current mode when you type `/`. The list
+changes when you switch modes.
+
+| Command | Argument | Modes |
+|---|---|---|
+| `/review` | nothing (uncommitted changes), `staged`, `<branch>`, `A..B`, or files | Ask, Code, Agent |
+| `/test-gen` | `<Class> [method]`, or the class's file | Code, Agent |
+| `/doc` | a class, file or folder; add `--update` to refresh stale docs | Code, Agent |
+| `/compile` | nothing, or `all` | Code, Agent |
+
+A prompt that starts with one of these runs that command. Files you attach to the
+prompt are added to its argument, so `/review` with two `@file`s reviews those
+files. Any other `/word` goes to the model as ordinary text. A command typed in a
+mode that doesn't have it gets a short note instead.
+
+Every yes/no question a command asks is a permission request in the editor. None
+of them waits for typed input.
+
+- **`/review`** first shows what it read as a tool call with the files' locations.
+  A large diff is reviewed in chunks, one tool call per file or commit, each
+  holding that chunk's findings. The merged review streams as the message. The
+  review stays in the chat, so the next prompt can be "fix 1 and 3". In Code and
+  Ask mode you are asked whether to add the reviewed files to the chat. In Agent
+  mode the model reads them itself, so it doesn't ask.
+- **`/test-gen`** streams its plan, then asks *Accept plan* or *Cancel*. To change
+  the plan, choose *Cancel* and send the changes as your next prompt, for
+  example "also cover an empty password", or attach a source file it should read.
+  The revised plan is asked about again. A slash command, or switching to Ask
+  mode, drops the plan. The test file is an edit with a diff. Each Gradle compile
+  and test run is an execute tool call with its output streamed. The final message
+  reports the results and any suspected bugs.
+- **`/doc`** shows one edit tool call per file. Its progress shows the batch being
+  documented, and when the file is done it shows the diff for you to approve.
+  Batches that change code, not just comments, are dropped before you see the
+  diff.
+- **`/compile`** compiles the modules of the files in the chat, or every module
+  with `all` or when no files are in the chat. Each Gradle run is an execute tool
+  call. Errors in any file count. They are shown as the message, and then you are
+  asked *Ask the model to fix them?*. In Agent mode the agent does the fixing.
+
+**Stop** ends a command and kills a running Gradle process with everything it
+started. Edits the command already made are kept, and the model is told on the
+next prompt which files they were. There is no `/undo` here: revert them in the
+editor or with git.
+
 ## Not available
 
-Not available here: slash commands (`/undo`, `/review`, `/test-gen`, ...),
+Not available here: the other slash commands (`/undo`, `/add`, `/run`, ...),
 images, reopening old sessions, and MCP servers passed by the editor (ignored).
 In Code mode, lint, compile checks and tests run after edits as usual. See
 [Automatic checks](checks.md). In Agent mode the model runs them itself, with

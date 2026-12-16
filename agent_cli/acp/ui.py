@@ -10,6 +10,9 @@
                 while a tool runs: a permission request for that tool call, with
                 allow_always too (remembered for the session)
 - tool_start / tool_done -> tool_call / tool_call_update, plan() -> plan
+- slash commands (AcpCoder): each stage is a tool call (step_begin / step_progress
+  / step_end). A review chunk's reply is captured into its tool call instead of
+  the message; a documented file's reply is dropped, its diff shown instead.
 - agent mode (reset(tool_format)): AgentReplyFilter streams the reply's prose up to
   its first tool call; reply() sends what the filter held back. Tool calls come
   from AcpAgent through tool_begin / tool_diff / tool_output / tool_finish.
@@ -20,6 +23,7 @@ TurnCancelled, which unwinds Coder.send in the worker thread.
 import itertools
 import json
 import re
+import time
 from contextlib import contextmanager
 from typing import List, Optional, Tuple
 
@@ -35,6 +39,14 @@ PERMISSION_OPTIONS = [
     {"optionId": ALLOW, "name": "Allow", "kind": "allow_once"},
     {"optionId": REJECT, "name": "Reject", "kind": "reject_once"},
 ]
+
+
+def permission_options(labels: Optional[Tuple[str, str]] = None) -> List[dict]:
+    """allow_once / reject_once, named as the question's answers when it has labels."""
+    if not labels:
+        return PERMISSION_OPTIONS
+    return [{"optionId": ALLOW, "name": labels[0], "kind": "allow_once"},
+            {"optionId": REJECT, "name": labels[1], "kind": "reject_once"}]
 
 
 def agent_permission_options(always: str) -> List[dict]:
@@ -298,7 +310,8 @@ class AgentReplyFilter:
 
 
 class _ToolCall:
-    """The agent-mode tool call that is running: what confirm() asks about."""
+    """The tool call that is running (an agent tool, a Gradle run, a command's
+    stage): what confirm() asks about, and where say() notes go."""
 
     def __init__(self, id: str, title: str, kind: str, always: Optional[Tuple[str, str]]):
         self.id = id
@@ -309,6 +322,12 @@ class _ToolCall:
         self.locations: List[dict] = []
         self.notes: List[str] = []
         self.declined = False
+        # A command stage: what the model's reply does meanwhile. None: it streams
+        # as the message; "capture": into this tool call; "drop": not shown.
+        self.reply: Optional[str] = None
+        self.captured = ""
+        self.progress = ""
+        self.sent_at = 0.0
 
 
 class AcpUI(UI):
@@ -345,6 +364,13 @@ class AcpUI(UI):
                       "content": {"type": "text", "text": text}})
 
     def _out(self, kind: str, text: str) -> None:
+        call = self._tool
+        if kind == "message" and call is not None and call.reply is not None:
+            if call.reply == "capture":
+                call.captured += text
+                if time.monotonic() - call.sent_at >= 0.25:
+                    self._send_step(call)
+            return
         if kind == "message" and self.agent_mode:
             self._reply_chunk(text)
         else:
@@ -398,7 +424,7 @@ class AcpUI(UI):
         yield StatusHandle(lambda _text: self.session.check())
         self._flush_stream()  # not on an exception: a cancelled turn sends nothing more
 
-    def confirm(self, question, default: bool) -> bool:
+    def confirm(self, question, default: bool, labels: Optional[Tuple[str, str]] = None) -> bool:
         if self._tool is not None:
             return self._approve(self._tool)
         self._flush_stream()
@@ -406,14 +432,15 @@ class AcpUI(UI):
         title = plain(question)
         self._update({"sessionUpdate": "tool_call", "toolCallId": id, "title": title,
                       "kind": "other", "status": "pending"})
-        ok = self.ask(id, title)
+        ok = self.ask(id, title, permission_options(labels))
         self._update({"sessionUpdate": "tool_call_update", "toolCallId": id,
                       "status": "completed" if ok else "failed"})
         return ok
 
     def stream(self, delta: str) -> None:
         self.session.check()
-        self._streamed = True
+        if self._tool is None or self._tool.reply is None:
+            self._streamed = True  # a captured reply is not in the message
         for kind, text in self._filter.feed(delta):
             self._out(kind, text)
 
@@ -506,7 +533,7 @@ class AcpUI(UI):
         content = list(call.diffs) + [text_content(n) for n in call.notes]
         if call.declined:
             content.append(text_content("Rejected"))
-        elif call.kind == "edit" or failed:
+        elif call.kind in ("edit", "think", "read") and output:
             content.append(text_content(output))
         elif output:
             content.append(fenced(clip(output)))
@@ -515,6 +542,42 @@ class AcpUI(UI):
         if call.locations:
             update["locations"] = call.locations
         self._update(update)
+
+    # ---- slash commands (AcpCoder) ----
+
+    def step_begin(self, title: str, kind: str, locations: List[dict]) -> None:
+        """A stage of a command, as a tool call. A think stage captures the
+        model's reply; an edit stage drops it (its diff is what counts)."""
+        self.tool_begin(self.new_id("step"), title, kind, None, locations)
+        self._tool.reply = {"think": "capture", "edit": "drop"}.get(kind)
+
+    def step_progress(self, text: str) -> None:
+        call = self._tool
+        if call is not None:
+            call.progress = text
+            self._send_step(call)
+
+    def step_end(self, ok: bool = True) -> None:
+        call = self._tool
+        if call is not None:
+            self._flush_stream()
+            self.tool_finish("completed" if ok else "failed",
+                             call.captured if call.reply == "capture" else call.progress)
+
+    def _send_step(self, call: _ToolCall) -> None:
+        text = call.captured if call.reply == "capture" else call.progress
+        call.sent_at = time.monotonic()
+        self._update({"sessionUpdate": "tool_call_update", "toolCallId": call.id,
+                      "content": list(call.diffs) + [text_content(n) for n in call.notes]
+                      + ([text_content(text)] if text else [])})
+
+    def running_kind(self) -> Optional[str]:
+        """The kind of the running tool call, if any."""
+        return self._tool.kind if self._tool is not None else None
+
+    def approve_running(self) -> bool:
+        """Ask permission for the running tool call (an edit stage's diff)."""
+        return self._tool is not None and self._approve(self._tool)
 
     def _approve(self, call: _ToolCall) -> bool:
         """confirm() while a tool call runs: may it go ahead?"""
@@ -565,8 +628,8 @@ class AcpUI(UI):
                 {"type": "content", "content": {"type": "text", "text": note}}]
         self._update(update)
 
-    def ask(self, id: str, title: str) -> bool:
+    def ask(self, id: str, title: str, options: Optional[List[dict]] = None) -> bool:
         """session/request_permission for tool call `id`: True if allowed."""
         self.session.check()
-        outcome = self.session.request_permission({"toolCallId": id, "title": title})
+        outcome = self.session.request_permission({"toolCallId": id, "title": title}, options)
         return outcome.get("outcome") == "selected" and outcome.get("optionId") == ALLOW

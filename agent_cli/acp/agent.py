@@ -6,14 +6,9 @@ which AcpUI turns into session/request_permission on that tool call. Reads and
 writes go through the editor's buffers when the client offers fs/*; commands
 stream their output into the tool call and are killed on session/cancel.
 """
-import codecs
-import os
 import re
 import shlex
-import signal
 import subprocess
-import threading
-import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -21,10 +16,10 @@ from ..agent import Agent
 from ..config import Config
 from ..term import reveal
 from ..tools import Tools
-from .ui import AcpUI, TurnCancelled
+from .proc import run_streaming
+from .ui import AcpUI
 
 COMMAND_TIMEOUT = 120  # seconds, as in the terminal
-OUTPUT_EVERY = 0.25    # seconds between streamed output updates of a command
 
 # ACP kind of each tool. todo has no tool call: it updates the plan.
 KINDS = {
@@ -125,7 +120,7 @@ def _int(value) -> Optional[int]:
         return None
 
 
-def _first_change(old: str, new: str) -> int:
+def first_change(old: str, new: str) -> int:
     """1-based line of the first difference, for the client to jump to."""
     a, b = old.split("\n"), new.split("\n")
     for i, (x, y) in enumerate(zip(a, b)):
@@ -157,89 +152,15 @@ class AcpTools(Tools):
         Returns False if an added line has hidden characters, as in the terminal."""
         p = self._resolve(rel)
         self.ui.tool_diff(str(p), old_text if p.exists() else None, new_text,
-                          _first_change(old_text, new_text))
+                          first_change(old_text, new_text))
         kept = set(self._diff_lines(old_text))
         return all(reveal(line) == line for line in self._diff_lines(new_text) if line not in kept)
 
     def _shell(self, command: str) -> subprocess.CompletedProcess:
         """Run the command, streaming its output into the tool call. session/cancel
         kills it (and what it started) and ends the turn."""
-        proc = subprocess.Popen(command, shell=True, cwd=self.root, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True)
-        out: List[str] = []
-        err: List[str] = []
-        both: List[str] = []  # in arrival order, for the client
-        lock = threading.Lock()
-
-        def pump(stream, into: List[str]) -> None:
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            fd = stream.fileno()
-            while True:
-                try:
-                    data = os.read(fd, 65536)
-                except OSError:  # closed under us: the command is over
-                    return
-                text = decoder.decode(data, final=not data)
-                if text:
-                    with lock:
-                        into.append(text)
-                        both.append(text)
-                if not data:
-                    return
-
-        readers = [threading.Thread(target=pump, args=(proc.stdout, out), daemon=True),
-                   threading.Thread(target=pump, args=(proc.stderr, err), daemon=True)]
-        for r in readers:
-            r.start()
-        deadline = time.monotonic() + COMMAND_TIMEOUT
-        shown, last = 0, 0.0
-        try:
-            while proc.poll() is None or any(r.is_alive() for r in readers):
-                if self.session.cancelled():
-                    _kill(proc)
-                    with lock:
-                        so_far = "".join(both)
-                    self.ui.tool_cancelled(so_far)
-                    raise TurnCancelled()
-                if time.monotonic() > deadline:
-                    _kill(proc)
-                    raise subprocess.TimeoutExpired(command, COMMAND_TIMEOUT)
-                if proc.poll() is not None:
-                    for r in readers:  # a background child may keep the pipes open
-                        r.join(timeout=1)
-                    break
-                now = time.monotonic()
-                with lock:
-                    count, text = len(both), "".join(both)
-                if count != shown and now - last >= OUTPUT_EVERY:
-                    self.ui.tool_output(text)
-                    shown, last = count, now
-                time.sleep(0.05)
-        finally:
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        with lock:
-            return subprocess.CompletedProcess(command, proc.returncode, "".join(out), "".join(err))
-
-
-def _kill(proc: subprocess.Popen) -> None:
-    """Stop the command and everything it started (its own process group)."""
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, AttributeError):
-        proc.terminate()
-    try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, AttributeError):
-            proc.kill()
-        proc.wait()
+        code, out, err = run_streaming(command, self.root, COMMAND_TIMEOUT, self.session, self.ui)
+        return subprocess.CompletedProcess(command, code, out, err)
 
 
 class AcpAgent(Agent):

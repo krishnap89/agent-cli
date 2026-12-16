@@ -59,6 +59,8 @@ class AcpServer:
             return
         if method != "session/prompt":  # the worker answers the prompt when the turn ends
             self.transport.respond(id, result)
+        if method == "session/new":  # once the client knows the session
+            self.sessions[result["sessionId"]].send_commands()
 
     def on_notification(self, method: str, params: dict) -> None:
         if method == "session/cancel":

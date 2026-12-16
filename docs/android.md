@@ -35,7 +35,7 @@ failures; `full` reports all violations.
 
 **New commands:**
 
-    /compile [all]    run compile check on modules of files in chat
+    /compile [all]    compile the modules of files in chat (all: every module); every error counts
     /modules          list detected modules and file-to-module mapping
 
 ## Gradle and the corporate proxy

@@ -1,5 +1,6 @@
 """One ACP session: a Coder (ask, code) and an Agent (agent) for the session's
-cwd, driven by AcpUI.
+cwd, driven by AcpUI. A prompt starting with a slash command (commands.py) runs
+that command on the Coder instead.
 
 session/prompt runs Coder.send or Agent.ask in a worker thread, so the protocol keeps being
 read while the turn runs (permission answers, file contents, session/cancel).
@@ -8,18 +9,22 @@ absolute ones.
 """
 import glob
 import re
+import subprocess
 import sys
 import threading
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from ..coder import Coder, Refusal
 from ..config import Config
 from .. import textfile
 from .transport import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Pending, RpcError
-from .agent import AcpAgent
+from . import commands
+from .agent import AcpAgent, first_change
+from .proc import run_streaming
 from .ui import PERMISSION_OPTIONS, AcpUI, TurnCancelled
 
 MODES = [
@@ -63,8 +68,13 @@ class AcpCoder(Coder):
     diff, written only once the user allows it, through the editor's buffers
     when the client offers fs/*."""
 
+    plan_asks_again = True  # each revision of a test plan is asked about again
+
     def __init__(self, cfg: Config, mode: str, ui: AcpUI, session: "Session"):
         self.session = session
+        # A test plan the user did not accept: (target, method, plan). The next
+        # prompt, if it is not a command, is taken as changes to it.
+        self.pending_plan: Optional[Tuple[str, str, str]] = None
         super().__init__(cfg, mode, ui)
 
     def _read_text(self, path: Path) -> str:
@@ -81,6 +91,18 @@ class AcpCoder(Coder):
     def _write_edit(self, rel: str, old: Optional[str], new: str, data: bytes,
                     record) -> Optional[Refusal]:
         ui: AcpUI = self.ui  # type: ignore[assignment]
+        if ui.running_kind() == "edit":  # a /doc file: its own tool call shows the diff
+            ui.tool_diff(str(self.root / rel), old, new, first_change(old or "", new))
+            if not ui.approve_running():
+                return Refusal(f"The user rejected the edit to {rel}; it is unchanged.")
+            record()
+            try:
+                if not self.session.write_file(self.root / rel, data.decode("utf-8")):
+                    super()._write_edit(rel, old, new, data, lambda: None)
+            except (OSError, RpcError) as e:
+                ui.say(f"Could not write it: {e}")
+                return Refusal(f"Writing {rel} failed: {e}")
+            return None
         id = ui.edit_start(rel, old, new)
         if not ui.ask(id, f"{'Create' if old is None else 'Edit'} {rel}"):
             ui.edit_end(id, False, "Rejected")
@@ -97,6 +119,53 @@ class AcpCoder(Coder):
 
     def _print_usage(self, usage) -> None:
         pass  # token counts are a terminal footer
+
+    # ---- slash commands ----
+
+    def _gradle(self, tasks: List[str], timeout: int) -> Tuple[bool, str]:
+        """A Gradle run as an execute tool call, its output streamed; session/cancel kills it."""
+        ui: AcpUI = self.ui  # type: ignore[assignment]
+        command = "./gradlew " + " ".join(tasks)
+        ui.tool_begin(ui.new_id("gradle"), f"Run {command}", "execute",
+                      {"command": f"{command} {self.cfg.gradle_args}".strip()}, [])
+        try:
+            code, out, err = run_streaming([str(self.root / "gradlew")] + tasks + self.cfg.gradle_args.split(),
+                                           self.root, timeout, self.session, ui)
+        except subprocess.TimeoutExpired:
+            output = f"Gradle timed out after {timeout}s"
+            ui.tool_finish("failed", output)
+            return False, output
+        except OSError as e:
+            output = f"Could not run ./gradlew: {e}"
+            ui.tool_finish("failed", output)
+            return False, output
+        output = (out + err).strip()
+        ui.tool_finish("completed" if code == 0 else "failed", output)
+        return code == 0, output
+
+    @contextmanager
+    def _step(self, say: str, title: str, kind: str = "think",
+              files: Sequence[str] = ()) -> Iterator:
+        ui: AcpUI = self.ui  # type: ignore[assignment]
+        ui.step_begin(title, kind, [{"path": str(self.root / f)} for f in list(files)[:20]])
+        try:
+            yield ui.step_progress
+        except TurnCancelled:
+            raise
+        except BaseException:
+            ui.step_end(False)
+            raise
+        ui.step_end(True)
+
+    def _plan_choice(self, target: str, method: str, plan_text: str) -> str:
+        ok = self.ui.confirm("Accept this test plan?", default=True, labels=("Accept plan", "Cancel"))
+        return "a" if ok else "c"
+
+    def _plan_cancelled(self, target: str, method: str, plan_text: str) -> None:
+        self.pending_plan = (target, method, plan_text)
+        self.ui.say("Plan not accepted. To change it, send the changes as your next prompt "
+                    "(e.g. \"also cover an empty password\"), or attach a source file it should "
+                    "read. A slash command, or Ask mode, drops the plan.")
 
 
 class Session:
@@ -194,6 +263,12 @@ class Session:
             raise RpcError(INVALID_PARAMS, f"unknown mode {mode_id!r}")
         self.mode = mode_id  # a running turn keeps its mode; the next one uses this
         self.update({"sessionUpdate": "current_mode_update", "currentModeId": mode_id})
+        self.send_commands()
+
+    def send_commands(self) -> None:
+        """available_commands_update: the slash commands of the current mode."""
+        self.update({"sessionUpdate": "available_commands_update",
+                     "availableCommands": commands.available(self.mode)})
 
     def prompt(self, request_id, params: dict) -> None:
         blocks = params.get("prompt")
@@ -225,25 +300,40 @@ class Session:
             self._local.turn = turn
             mode = self.mode
             agent = self.agent if mode == "agent" else None
-            self.ui.reset(agent.cfg.tool_format if agent else None)
             coder = self.coder
             history = len(coder.history)
+            undo_steps = len(coder.undo_stack)
             messages = len(agent.messages) if agent else 0
+            command: Optional[Tuple[str, str]] = None
             reason = "end_turn"
             try:
                 self.check()
-                text = self._prompt_text(blocks, attach=agent is None)
-                if agent is not None:
-                    if text.strip():
-                        agent.ask(text)
-                    reason = AGENT_STOP.get(agent.stop_reason, reason)
+                pending, coder.pending_plan = coder.pending_plan, None
+                command = commands.parse(self._first_text(blocks))
+                if command is not None:
+                    self.ui.reset()
+                    self._run_command(command[0], self._command_arg(command[1], blocks), mode, agent)
+                elif pending is not None and mode != "ask":
+                    self.ui.reset()  # changes to the test plan the user did not accept
+                    command = ("test-gen", "")
+                    coder.mode = "code"
+                    coder.test_gen(pending[0], pending[1],
+                                   revise=(pending[2], self._command_arg("", blocks, skip_first=False)))
+                    self._share(coder.history[history:], agent)
                 else:
-                    coder.mode = mode
-                    coder.last_finish = ""
-                    if text.strip():
-                        coder.send(text, mode=mode)
-                    if coder.last_finish == "length":
-                        reason = "max_tokens"
+                    self.ui.reset(agent.cfg.tool_format if agent else None)
+                    text = self._prompt_text(blocks, attach=agent is None)
+                    if agent is not None:
+                        if text.strip():
+                            agent.ask(text)
+                        reason = AGENT_STOP.get(agent.stop_reason, reason)
+                    else:
+                        coder.mode = mode
+                        coder.last_finish = ""
+                        if text.strip():
+                            coder.send(text, mode=mode)
+                        if coder.last_finish == "length":
+                            reason = "max_tokens"
             except TurnCancelled:
                 pass
             except Exception as e:  # report it, keep the session usable
@@ -257,9 +347,86 @@ class Session:
                     # A cancelled request leaves no unanswered question in the history
                     if agent is not None:
                         agent.close_cancelled(messages)
-                    elif len(coder.history) == history + 1 and coder.history[-1]["role"] == "user":
+                    if command is not None:
+                        self._command_cancelled(command[0], history, undo_steps, agent)
+                    elif agent is None and len(coder.history) == history + 1 \
+                            and coder.history[-1]["role"] == "user":
                         coder.history.pop()
             self._answer(turn, "cancelled" if turn.cancelled.is_set() else reason)
+
+    def _run_command(self, name: str, arg: str, mode: str, agent: Optional[AcpAgent]) -> None:
+        coder = self.coder
+        if mode not in commands.BY_NAME[name]["modes"]:
+            self.ui.say(f"/{name} works in {commands.where(name)}.")
+            return
+        coder.mode = "ask" if mode == "ask" else "code"
+        coder.offer_reviewed_files = agent is None  # the agent reads files itself
+        fix = None
+        if agent is not None:
+            def fix(errors: str) -> None:
+                self.ui.reset(agent.cfg.tool_format)
+                agent.ask(f"Fix these compile errors:\n\n{errors}")
+        start = len(coder.history)
+        commands.run(coder, name, arg, fix)
+        self._share(coder.history[start:], agent)
+
+    @staticmethod
+    def _share(entries: List[dict], agent: Optional[AcpAgent]) -> None:
+        """Agent mode: give the agent what a command left in the Coder's history (a
+        review, a report), so "fix 1 and 3" works next. Exchanges that carry
+        SEARCH/REPLACE blocks stay out: they teach another edit format."""
+        if agent is None:
+            return
+        i = 0
+        while i + 1 < len(entries):
+            user, reply = entries[i], entries[i + 1]
+            if user["role"] == "user" and reply["role"] == "assistant":
+                if "<<<<<<< SEARCH" not in user["content"] + reply["content"]:
+                    agent.messages += [dict(user), dict(reply)]
+                i += 2
+            else:
+                i += 1
+
+    def _command_cancelled(self, name: str, history: int, undo_steps: int,
+                           agent: Optional[AcpAgent]) -> None:
+        """Forget a cancelled command's half-finished exchange. Edits it already
+        made stay, and stay on the undo stack; the model is told about them."""
+        coder = self.coder
+        del coder.history[history:]
+        if len(coder.undo_stack) > undo_steps:
+            files = sorted({f for step in coder.undo_stack[undo_steps:] for f in step})
+            note = [{"role": "user", "content": f"I cancelled /{name}. The edits it had already "
+                                                f"made are kept: {', '.join(files)}."},
+                    {"role": "assistant", "content": "Ok."}]
+            coder.history += note
+            if agent is not None:
+                agent.messages += [dict(m) for m in note]
+
+    @staticmethod
+    def _first_text(blocks: List[dict]) -> str:
+        for b in blocks:
+            if isinstance(b, dict) and b.get("type") == "text":
+                return b.get("text") or ""
+        return ""
+
+    def _command_arg(self, arg: str, blocks: List[dict], skip_first: bool = True) -> str:
+        """A command's argument, with the project files the prompt links (for
+        /review <files>, /doc <file>) and its other text blocks added.
+        skip_first: the first text block is the command line, already in `arg`."""
+        parts = [arg] if arg else []
+        first = skip_first
+        for b in blocks:
+            kind = b.get("type") if isinstance(b, dict) else None
+            if kind == "text":
+                if not first:
+                    parts.append(b.get("text") or "")
+                first = False
+            elif kind in ("resource_link", "resource"):
+                uri = b.get("uri", "") if kind == "resource_link" else (b.get("resource") or {}).get("uri", "")
+                rel = self._rel(uri)
+                if rel:
+                    parts.append(rel)
+        return " ".join(p.strip() for p in parts if p.strip())
 
     def _answer(self, turn: Turn, reason: str) -> None:
         if turn.answer_once():

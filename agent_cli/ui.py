@@ -12,7 +12,7 @@ Rich print options: other UIs may ignore them.
 import io
 import time
 from contextlib import contextmanager
-from typing import Callable, Iterator, List, Optional, Union
+from typing import Callable, Iterator, List, Optional, Tuple, Union
 
 from rich.console import Console
 from rich.errors import LiveError, MarkupError
@@ -51,8 +51,10 @@ class UI:
         Yields a StatusHandle. timer=True adds the elapsed time (long commands)."""
         raise NotImplementedError
 
-    def confirm(self, question, default: bool) -> bool:
-        """Ask a yes/no question; `default` is the answer to a bare Enter."""
+    def confirm(self, question, default: bool, labels: Optional[Tuple[str, str]] = None) -> bool:
+        """Ask a yes/no question; `default` is the answer to a bare Enter.
+        labels: names for the two answers, e.g. ("Accept plan", "Cancel"), where
+        the front end shows buttons; the terminal asks y/n."""
         raise NotImplementedError
 
     def stream(self, delta: str) -> None:
@@ -180,7 +182,7 @@ class TerminalUI(UI):
             if shown is not None:
                 shown.stop()
 
-    def confirm(self, question, default: bool) -> bool:
+    def confirm(self, question, default: bool, labels: Optional[Tuple[str, str]] = None) -> bool:
         return self.prompt.ask(question, default=default)
 
     def stream(self, delta: str) -> None:
