@@ -8,6 +8,7 @@ The model sees repo-relative paths, as in the terminal; the client gets
 absolute ones.
 """
 import glob
+import os
 import re
 import subprocess
 import sys
@@ -35,6 +36,20 @@ MODES = [
                     "commands and edits"},
 ]
 DEFAULT_MODE = "code"
+
+
+def start_mode() -> str:
+    """The mode a new session starts in: AGENT_ACP_MODE (ask, code or agent), for
+    editors that show no mode picker; code when unset or unknown."""
+    value = os.getenv("AGENT_ACP_MODE", "").strip().lower()
+    if not value:
+        return DEFAULT_MODE
+    if value not in {m["id"] for m in MODES}:
+        print(f"agent-acp: AGENT_ACP_MODE={value!r} is not ask, code or agent; "
+              f"starting in {DEFAULT_MODE}", file=sys.stderr)
+        return DEFAULT_MODE
+    return value
+
 # After session/cancel, how long to wait for the worker to stop before
 # answering the prompt anyway (it may be waiting for the model's first token).
 CANCEL_GRACE = 2.0
@@ -174,7 +189,7 @@ class Session:
         self.id = session_id
         self.root = cwd.resolve()
         self.client_fs = client_fs  # {"readTextFile": bool, "writeTextFile": bool}
-        self.mode = DEFAULT_MODE
+        self.mode = start_mode()
         self._local = threading.local()  # .turn: the Turn the current worker runs
         self._turn: Optional[Turn] = None   # the latest turn
         self._turn_lock = threading.Lock()  # one Coder.send at a time

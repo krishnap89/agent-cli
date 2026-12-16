@@ -9,7 +9,9 @@ What you get:
 
 - **Three modes**, picked in the editor's chat: **Code** (the default) edits files,
   **Ask** only answers, and **Agent** works through a task with tools, as `agent`
-  does in the terminal. See [Agent mode](#agent-mode).
+  does in the terminal. See [Agent mode](#agent-mode). If your editor shows no
+  mode picker, set `AGENT_ACP_MODE` to `ask`, `code` or `agent` in the config's
+  `env` to choose the mode new sessions start in.
 - **Streamed answers**, with the model's thinking shown apart, where the editor
   shows thoughts.
 - **Each edit is a diff you approve.** Every SEARCH/REPLACE block becomes a tool
@@ -201,6 +203,9 @@ the terminal: compile checks and ktlint run after edits. See
   out of date: re-run `pip install -e .`.
 - **Nothing comes back from the model:** check `AGENT_BASE_URL` and `AGENT_MODEL`
   in the config's `env`. Errors are shown in the chat.
+- **Always in Code mode, with no mode picker** (Android Studio may not show one):
+  set `"AGENT_ACP_MODE": "agent"` in the config's `env` and start a new session.
+  An unknown value starts in Code mode and is reported on stderr.
 - **To see the protocol traffic,** set `AGENT_ACP_LOG=1`. Every message in either
   direction is appended to `~/.config/agent-cli/acp.log`, masked as model requests
   are. See [Masking](redaction.md). The log holds the file contents and prompts you

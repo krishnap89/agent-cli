@@ -461,6 +461,25 @@ class AgentModeTest(AcpTestCase):
         self.assertIn("Answer the user's questions", self.server.requests[-1]["messages"][0]["content"])
         self.assertEqual(c.text(), "Code answer.Agent answer.Ask answer.")  # one per turn
 
+    def test_starting_mode_from_env(self):
+        c = self.client([call("list_dir"), "Agent answer."], AGENT_TOOL_FORMAT="xml",
+                        AGENT_ACP_MODE="Agent")
+        new = c.request("session/new", {"cwd": str(self.root), "mcpServers": []})
+        self.assertEqual(new["modes"]["currentModeId"], "agent")
+        c.wait_for(lambda: c.of("available_commands_update"))
+        names = [x["name"] for x in c.of("available_commands_update")[-1]["availableCommands"]]
+        self.assertIn("compile", names)  # agent-mode commands
+        self.assertEqual(c.prompt(new["sessionId"], "list files"), "end_turn")
+        self.assertIn("run_command", self.server.requests[0]["messages"][0]["content"])
+        self.assertEqual(c.of("tool_call")[-1]["title"], "List .")
+        c.request("session/set_mode", {"sessionId": new["sessionId"], "modeId": "code"})
+        self.assertEqual(c.of("current_mode_update")[-1]["currentModeId"], "code")
+
+    def test_unknown_starting_mode_falls_back_to_code(self):
+        c = self.client([], AGENT_ACP_MODE="turbo")
+        new = c.request("session/new", {"cwd": str(self.root), "mcpServers": []})
+        self.assertEqual(new["modes"]["currentModeId"], "code")
+
 
 class AgentReplyFilterTest(unittest.TestCase):
     def run_filter(self, fmt: str, text: str, size: int):
